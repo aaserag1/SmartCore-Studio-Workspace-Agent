@@ -267,7 +267,7 @@ async function forwardPromptToTab(req, socket) {
       if (!/receiving end does not exist/i.test(String(error?.message || error)) || !isCurrent()) throw error;
       await chrome.scripting.executeScript({
         target: { tabId },
-        files: ["bridge_content.js"],
+        files: ["bridge_content.js", "page_companion.js"],
       });
       if (!isCurrent()) return;
       answer = await chrome.tabs.sendMessage(tabId, payload, { frameId: 0 });

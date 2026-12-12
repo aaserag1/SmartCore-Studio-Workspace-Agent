@@ -11,6 +11,7 @@
 # Frontend & Desktop builds
 node_modules/
 app/dist/
+*.tsbuildinfo
 desktop/dist/
 desktop/release/
 desktop/resources/

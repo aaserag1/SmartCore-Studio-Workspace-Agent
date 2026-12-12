@@ -16,7 +16,9 @@ from check_config import (
     split_key_values,
     update_env_variables,
 )
-from doctor import probe_provider_key, run_diagnostics
+from doctor import run_diagnostics
+from chat_engine import studio_model_catalog
+from key_health import inspect_key
 from presets import PRESETS, get_preset_names, write_preset_config
 from stats import reset_stats, summarize_stats
 from studio_models import (
@@ -37,16 +39,16 @@ from studio_runtime import (
 )
 
 
-KNOWN_PROVIDER_ENV_VARS = frozenset(
-    {
-        "GEMINI_API_KEY",
-        "DEEPSEEK_API_KEY",
-        "GROQ_API_KEY",
-        "OPENROUTER_API_KEY",
-        "OPENAI_API_KEY",
-        "FAL_KEY",
-    }
+KNOWN_PROVIDERS = (
+    ("gemini", "GEMINI_API_KEY", "Google Gemini (Chat, Images, Veo)"),
+    ("deepseek", "DEEPSEEK_API_KEY", "DeepSeek (Chat & Reasoning)"),
+    ("groq", "GROQ_API_KEY", "Groq (Fast Inference)"),
+    ("openrouter", "OPENROUTER_API_KEY", "OpenRouter"),
+    ("openai", "OPENAI_API_KEY", "OpenAI (Chat & Images)"),
+    ("fal", "FAL_KEY", "fal.ai (Images & Video)"),
 )
+KNOWN_PROVIDER_ENV_VARS = frozenset(env_var for _, env_var, _ in KNOWN_PROVIDERS)
+ENV_BY_PROVIDER = {provider: env_var for provider, env_var, _ in KNOWN_PROVIDERS}
 
 
 def _allowed_provider_env_vars(config_path: Path) -> set[str]:
@@ -75,19 +77,9 @@ def _build_key_inventory(config_path: Path, env_path: Path) -> dict[str, Any]:
     env_map = _effective_env(env_path)
     config = read_config(config_path)
 
-    known_providers = [
-        ("gemini", "GEMINI_API_KEY", "Google Gemini (Chat, Images, Veo)"),
-        ("deepseek", "DEEPSEEK_API_KEY", "DeepSeek (Chat & Reasoning)"),
-        ("groq", "GROQ_API_KEY", "Groq (Fast Inference)"),
-        ("openrouter", "OPENROUTER_API_KEY", "OpenRouter"),
-        ("openai", "OPENAI_API_KEY", "OpenAI (Chat & Images)"),
-        ("fal", "FAL_KEY", "fal.ai (Images & Video)"),
-    ]
     providers: list[dict[str, Any]] = []
-    seen_vars: set[str] = set()
 
-    for provider_id, var_name, label in known_providers:
-        seen_vars.add(var_name)
+    for provider_id, var_name, label in KNOWN_PROVIDERS:
         keys = resolve_provider_keys(var_name, env_map)
         providers.append(
             {
@@ -114,6 +106,7 @@ def _build_key_inventory(config_path: Path, env_path: Path) -> dict[str, Any]:
             "value": master_key,
         },
         "providers": providers,
+        "chat_models": studio_model_catalog(env_map),
         "available_models": [
             str(dep["model_name"])
             for dep in config.get("model_list", [])
@@ -284,15 +277,21 @@ def create_admin_router(
 
     @router.post("/api/keys/probe")
     def api_probe_key(body: KeyProbeBody) -> dict[str, Any]:
-        env_var = _require_provider_env_var(body.env_var)
+        if ENV_BY_PROVIDER.get(body.provider) != body.env_var:
+            raise HTTPException(status_code=400, detail="Choose the matching provider for this key.")
+        if body.generate and body.provider != "openrouter":
+            raise HTTPException(status_code=400, detail="Free generation tests are available for OpenRouter.")
         env_map = _effective_env(env_file)
-        keys = resolve_provider_keys(env_var, env_map)
+        keys = resolve_provider_keys(body.env_var, env_map)
         if body.index > len(keys):
             raise HTTPException(status_code=404, detail="Key index out of range.")
-        result = probe_provider_key(
-            body.provider, keys[body.index - 1], key_index=body.index
+        models = [
+            row["model"] for row in studio_model_catalog(env_map, provider_filter=body.provider)
+        ] if body.provider != "openrouter" else None
+        return inspect_key(
+            body.provider, keys[body.index - 1], index=body.index, studio_models=models,
+            stats_db_path=stats_db_path, generate=body.generate,
         )
-        return {"name": result.name, "status": result.status, "detail": result.detail}
 
     @router.post("/api/keys/master/rotate")
     def api_rotate_master_key() -> dict[str, Any]:

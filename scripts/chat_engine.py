@@ -6,6 +6,7 @@ from __future__ import annotations
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,10 @@ from check_config import (  # noqa: E402
     resolve_provider_keys,
 )
 from metrics_callback import SmartCoreMetricsLogger  # noqa: E402
+from free_catalog import FREE_MODEL  # noqa: E402
+from free_engine import stream_free  # noqa: E402
+from local_inference import LOCAL_MODEL, LocalInference  # noqa: E402
+from openrouter_models import FREE_ROUTER, free_model_ids  # noqa: E402
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CHAT_DB = PROJECT_ROOT / ".smartcore" / "chat.db"
@@ -37,6 +42,42 @@ PROVIDER_OPENAI_BASES: dict[str, str] = {
     "openrouter": "https://openrouter.ai/api/v1",
     "openai": "https://api.openai.com/v1",
 }
+
+STUDIO_AUTO_MODEL = "studio/auto"
+STUDIO_FREE_MODEL = "studio/openrouter/openrouter/free"
+STUDIO_PROVIDER_MODELS = (
+    ("gemini", "gemini-3.1-flash-lite", "GEMINI_API_KEY"),
+    ("deepseek", "deepseek-flash", "DEEPSEEK_API_KEY"),
+    ("gemini", "gemini-3.5-flash", "GEMINI_API_KEY"),
+    ("deepseek", "deepseek-v4-pro", "DEEPSEEK_API_KEY"),
+)
+GROQ_STUDIO_MODELS = (
+    ("groq", "qwen/qwen3.8-27b", "GROQ_API_KEY"),
+    ("groq", "openai/gpt-oss-20b", "GROQ_API_KEY"),
+    ("groq", "openai/gpt-oss-120b", "GROQ_API_KEY"),
+)
+
+
+def _studio_models(environ: Mapping[str, str], *, include_openrouter: bool = True):
+    yield from STUDIO_PROVIDER_MODELS
+    yield from GROQ_STUDIO_MODELS
+    keys = resolve_provider_keys("OPENROUTER_API_KEY", environ) if include_openrouter else []
+    if keys:
+        for model in free_model_ids(keys[0]):
+            yield "openrouter", model, "OPENROUTER_API_KEY"
+
+
+def studio_model_catalog(
+    environ: Mapping[str, str], *, provider_filter: str | None = None,
+) -> list[dict[str, str]]:
+    return [
+        {
+            "id": f"studio/{provider}/{model}", "provider": provider, "model": model,
+            "access": "free" if provider == "openrouter" else "account",
+        }
+        for provider, model, env_var in _studio_models(environ, include_openrouter=provider_filter in (None, "openrouter"))
+        if (provider_filter is None or provider == provider_filter) and resolve_provider_keys(env_var, environ)
+    ]
 
 _CHAT_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS conversations (
@@ -301,6 +342,35 @@ def resolve_chat_targets(
     preferred_key_index: int | None = None,
 ) -> list[ChatTarget]:
     """Build ordered primary + fallback targets for a chat request."""
+    requested_model = {
+        "studio/deepseek/deepseek-chat": "studio/deepseek/deepseek-flash",
+        "studio/deepseek/deepseek-reasoner": "studio/deepseek/deepseek-v4-pro",
+    }.get(requested_model, requested_model)
+    if requested_model.startswith("studio/"):
+        targets: list[ChatTarget] = []
+        if requested_model == STUDIO_FREE_MODEL:
+            models = (("openrouter", FREE_ROUTER, "OPENROUTER_API_KEY"),)
+        elif requested_model.startswith("studio/openrouter/"):
+            models = tuple(entry for entry in _studio_models(environ) if entry[0] == "openrouter")
+        else:
+            models = STUDIO_PROVIDER_MODELS + (() if requested_model == STUDIO_AUTO_MODEL else GROQ_STUDIO_MODELS)
+        for provider, model, env_var in models:
+            model_id = f"studio/{provider}/{model}"
+            if requested_model not in (model_id, STUDIO_AUTO_MODEL):
+                continue
+            keys = resolve_provider_keys(env_var, environ)
+            if not keys:
+                continue
+            slots = list(enumerate(keys, start=1))
+            if preferred_provider == provider and preferred_key_index and 1 <= preferred_key_index <= len(slots):
+                slots.insert(0, slots.pop(preferred_key_index - 1))
+            is_fallback = bool(targets)
+            targets.extend(
+                ChatTarget(model_id, provider, model, PROVIDER_OPENAI_BASES[provider], key, f"{provider}#{slot}", is_fallback)
+                for slot, key in slots
+            )
+        return targets
+
     model_groups: dict[str, list[dict[str, Any]]] = {}
     for dep in config.get("model_list", []):
         if not isinstance(dep, dict):
@@ -328,6 +398,10 @@ def resolve_chat_targets(
             api_base = str(params.get("api_base") or PROVIDER_OPENAI_BASES.get(provider, ""))
             if not api_base:
                 continue
+            if provider == "deepseek" and api_base.rstrip("/") == PROVIDER_OPENAI_BASES["deepseek"]:
+                upstream_model = {"deepseek-chat": "deepseek-flash", "deepseek-reasoner": "deepseek-v4-pro"}.get(
+                    upstream_model, upstream_model
+                )
 
             refs = sorted(collect_environment_references({"api_key": params.get("api_key")}))
             if not refs:
@@ -401,6 +475,9 @@ async def stream_chat_completion(
     preferred_key_index: int | None = None,
     temperature: float = 0.7,
     stats_logger: SmartCoreMetricsLogger | None = None,
+    free_council: bool = False,
+    local_runtime: LocalInference | None = None,
+    free_public_providers: tuple[str, ...] = (),
 ) -> AsyncIterator[dict[str, Any]]:
     """Stream completion events across gateway or direct provider pool with fallback.
 
@@ -412,8 +489,20 @@ async def stream_chat_completion(
     """
     import httpx
 
+    # Reserved route, independent of presets, gateway overrides and paid fallback chains.
+    if requested_model in (FREE_MODEL, LOCAL_MODEL):
+        async for event in stream_free(
+            environ=environ, messages=messages, temperature=temperature,
+            logger=stats_logger or SmartCoreMetricsLogger(), council=free_council,
+            local_runtime=local_runtime, local_only=requested_model == LOCAL_MODEL,
+            public_providers=free_public_providers,
+        ):
+            yield event
+        return
+
     config = read_config(config_path)
-    targets = resolve_chat_targets(
+    targets = await asyncio.to_thread(
+        resolve_chat_targets,
         config,
         requested_model,
         environ,
@@ -425,6 +514,7 @@ async def stream_chat_completion(
     use_gateway = bool(
         gateway_url
         and master_key
+        and not requested_model.startswith("studio/")
         and not preferred_provider
         and preferred_key_index is None
     )
@@ -465,9 +555,17 @@ async def stream_chat_completion(
         )
 
     if not attempts:
+        unavailable = (
+            requested_model.startswith("studio/openrouter/") and requested_model != STUDIO_FREE_MODEL
+            and bool(resolve_provider_keys("OPENROUTER_API_KEY", environ))
+        )
         yield {
             "type": "error",
-            "message": "No configured API keys found for this model. Add a key in Key Vault first.",
+            "message": (
+                "This free OpenRouter model is unavailable. Refresh the catalog or select OpenRouter Free Auto."
+                if unavailable else
+                "No configured API keys found for this model. Add a key in Key Vault first."
+            ),
         }
         return
 
@@ -484,6 +582,8 @@ async def stream_chat_completion(
                 "temperature": temperature,
                 "stream": True,
             }
+            if requested_model.startswith("studio/openrouter/"):
+                payload["provider"] = {"max_price": {"prompt": 0, "completion": 0, "request": 0}}
             full_text: list[str] = []
             total_tokens = 0
             actual_model = attempt["model"]
@@ -497,8 +597,17 @@ async def stream_chat_completion(
                     json=payload,
                 ) as response:
                     if response.status_code >= 400:
-                        body = await response.aread()
-                        snippet = body.decode("utf-8", errors="replace")[:180]
+                        if requested_model.startswith("studio/") or attempt["provider"] in {"deepseek", "groq", "openrouter"}:
+                            snippet = {
+                                401: "The provider rejected the API key.",
+                                403: "The key does not have access to this model.",
+                                404: "The model is unavailable for this account.",
+                                402: "Insufficient account balance. Check provider credit.",
+                                429: "Provider rate limit or quota reached.",
+                            }.get(response.status_code, "The provider rejected the request.")
+                        else:
+                            body = await response.aread()
+                            snippet = body.decode("utf-8", errors="replace")[:180]
                         errors.append(
                             f"{attempt['key_label']} HTTP {response.status_code}: {snippet}"
                         )

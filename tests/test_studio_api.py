@@ -15,12 +15,29 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from chat_engine import ChatStore, resolve_chat_targets  # noqa: E402
+from chat_engine import PROVIDER_OPENAI_BASES, ChatStore, resolve_chat_targets  # noqa: E402
 from check_config import read_config  # noqa: E402
+from openrouter_models import parse_free_model_ids  # noqa: E402
 import studio_api  # noqa: E402
 
 
 class ChatEngineUnitTests(unittest.TestCase):
+    def test_openrouter_catalog_excludes_paid_and_non_text_models(self) -> None:
+        def entry(model_id, price="0", output="text"):
+            return {
+                "id": model_id,
+                "architecture": {"output_modalities": [output]},
+                "pricing": {"prompt": "0", "completion": price},
+            }
+
+        self.assertEqual(parse_free_model_ids({"data": [
+            entry("vendor/valid:free"),
+            entry("vendor/paid", "0.01"),
+            entry("vendor/nonzero:free", "0.01"),
+            entry("vendor/image:free", output="image"),
+            entry("vendor/unknown:free", None),
+        ]}), ("openrouter/free", "vendor/valid:free"))
+
     def test_chat_store_crud_and_message_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = ChatStore(Path(tmp) / "chat.db")
@@ -110,12 +127,18 @@ class StudioApiTests(unittest.TestCase):
         from fastapi.testclient import TestClient
 
         class MockUpstream(BaseHTTPRequestHandler):
+            requests = []
+            router_constraints = []
+
             def log_message(self, format: str, *args: object) -> None:
                 return
 
             def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0"))
-                _ = self.rfile.read(length)
+                request = json.loads(self.rfile.read(length))
+                self.requests.append((self.path, request["model"], self.headers.get("Authorization")))
+                if self.path.startswith("/openrouter"):
+                    self.router_constraints.append(request.get("provider"))
                 if self.path.startswith("/primary"):
                     self.send_response(429)
                     self.end_headers()
@@ -234,18 +257,32 @@ general_settings:
                         )
                         self.assertEqual(denied_origin.status_code, 403)
 
+                        self.assertEqual(client.get("/api/keys").json()["chat_models"], [])
                         # Add multi-keys for Gemini + single key for DeepSeek
                         r1 = client.post(
                             "/api/keys/add",
                             json={"env_var": "GEMINI_API_KEY", "raw_keys": "g-key-one,g-key-two"},
                         )
                         self.assertEqual(r1.status_code, 200, r1.text)
+                        self.assertIn(
+                            {"id": "studio/gemini/gemini-3.1-flash-lite", "provider": "gemini",
+                             "model": "gemini-3.1-flash-lite", "access": "account"},
+                            r1.json()["chat_models"],
+                        )
                         r2 = client.post(
                             "/api/keys/add",
                             json={"env_var": "DEEPSEEK_API_KEY", "raw_keys": "ds-key-one"},
                         )
                         self.assertEqual(r2.status_code, 200, r2.text)
                         keys = client.get("/api/keys").json()
+                        mismatch = client.post("/api/keys/probe", json={
+                            "provider": "openrouter", "env_var": "DEEPSEEK_API_KEY",
+                        })
+                        self.assertEqual(mismatch.status_code, 400)
+                        paid_probe = client.post("/api/keys/probe", json={
+                            "provider": "deepseek", "env_var": "DEEPSEEK_API_KEY", "generate": True,
+                        })
+                        self.assertEqual(paid_probe.status_code, 400)
                         gemini = next(p for p in keys["providers"] if p["provider"] == "gemini")
                         self.assertEqual(gemini["key_count"], 2)
                         self.assertEqual(gemini["keys"][0]["masked"], "g-ke...-one")
@@ -313,6 +350,63 @@ general_settings:
                         assistant = reply.json()["assistant_message"]
                         self.assertEqual(assistant["content"], "Hello SmartCore")
                         self.assertEqual(assistant["is_fallback"], 1)
+
+                        # Direct Studio models work with a stopped gateway and independently of the preset.
+                        direct_bases = {
+                            "gemini": f"http://127.0.0.1:{port}/primary",
+                            "deepseek": f"http://127.0.0.1:{port}/fallback",
+                        }
+                        with patch.dict(PROVIDER_OPENAI_BASES, direct_bases):
+                            def send_with_model(model, *, stream=False):
+                                direct_chat = client.post("/api/chats", json={"title": "Direct", "model": model}).json()
+                                return client.post(f"/api/chats/{direct_chat['id']}/messages", json={
+                                    "content": "Say hello", "model": model, "stream": stream,
+                                })
+
+                            MockUpstream.requests.clear()
+                            failed = send_with_model("studio/gemini/gemini-3.1-flash-lite")
+                            self.assertEqual(failed.status_code, 502)
+                            self.assertIn("quota reached", failed.json()["detail"])
+                            self.assertNotIn("g-key-one", failed.text)
+                            self.assertEqual(
+                                MockUpstream.requests,
+                                [
+                                    ("/primary/chat/completions", "gemini-3.1-flash-lite", "Bearer g-key-two"),
+                                    ("/primary/chat/completions", "gemini-3.1-flash-lite", "Bearer g-key-one"),
+                                ],
+                            )
+                            direct = send_with_model("studio/deepseek/deepseek-chat").json()["assistant_message"]
+                            self.assertEqual(MockUpstream.requests[-1][1], "deepseek-flash")
+                            self.assertEqual((direct["content"], direct["provider"], direct["is_fallback"]),
+                                             ("Hello SmartCore", "deepseek", 0))
+                            automatic = send_with_model("studio/auto").json()["assistant_message"]
+                            self.assertEqual((automatic["provider"], automatic["is_fallback"]), ("deepseek", 1))
+                            streamed = send_with_model("studio/deepseek/deepseek-chat", stream=True)
+                            self.assertEqual(streamed.status_code, 200)
+                            self.assertIn("text/event-stream", streamed.headers["content-type"])
+                            self.assertIn("Hello SmartCore", streamed.text)
+
+                        with patch("chat_engine.free_model_ids", return_value=("openrouter/free", "vendor/valid:free")), patch.dict(
+                            PROVIDER_OPENAI_BASES, {"openrouter": f"http://127.0.0.1:{port}/openrouter"},
+                        ):
+                            saved_keys = client.post("/api/keys/add", json={
+                                "env_var": "OPENROUTER_API_KEY", "raw_keys": "router-fixture-key",
+                            })
+                            self.assertEqual(saved_keys.status_code, 200)
+                            router_catalog = [item for item in saved_keys.json()["chat_models"] if item["provider"] == "openrouter"]
+                            self.assertEqual([item["access"] for item in router_catalog], ["free", "free"])
+                            self.assertEqual([item["model"] for item in router_catalog], ["openrouter/free", "vendor/valid:free"])
+                            direct = send_with_model("studio/openrouter/vendor/valid:free")
+                            self.assertEqual(direct.json()["assistant_message"]["provider"], "openrouter")
+                            self.assertEqual(MockUpstream.requests[-1], (
+                                "/openrouter/chat/completions", "vendor/valid:free", "Bearer router-fixture-key",
+                            ))
+                            self.assertEqual(MockUpstream.router_constraints[-1], {
+                                "max_price": {"prompt": 0, "completion": 0, "request": 0},
+                            })
+                            old_count = len(MockUpstream.requests)
+                            self.assertEqual(send_with_model("studio/openrouter/vendor/paid").status_code, 502)
+                            self.assertEqual(len(MockUpstream.requests), old_count)
 
                         stats = client.get("/api/stats").json()
                         self.assertGreaterEqual(stats["total_requests"], 2)

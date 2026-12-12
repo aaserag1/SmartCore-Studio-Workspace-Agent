@@ -68,6 +68,23 @@ export interface KeyInventoryResponse {
   };
   providers: ProviderKeys[];
   available_models: string[];
+  chat_models?: Array<{ id: string; provider: string; model: string; access?: "free" | "account" }>;
+}
+
+export interface KeyHealth extends DoctorCheck {
+  reason: string;
+  checked_at: string;
+  stage: "credentials" | "catalog" | "balance" | "quota" | "generation";
+  credential_verified: boolean;
+  generation_verified: boolean;
+  http_status?: number;
+  retry_at?: string | null;
+  models: string[];
+  model_count?: number;
+  studio_models: string[];
+  balances?: Array<{ currency: "USD" | "CNY"; amount: string }>;
+  quota?: { used: number; remaining: number; limit: number };
+  test_model?: string;
 }
 
 export interface PresetItem {
@@ -155,6 +172,26 @@ export interface ConversationSummary {
   message_count: number;
 }
 
+export interface LocalModelStatus {
+  available: boolean;
+  ready: boolean;
+  running: boolean;
+  working: boolean;
+  can_import: boolean;
+  bytes: number;
+  size: number;
+  error: string;
+}
+
+export type PublicFreeProvider = "kilo" | "horde";
+
+export interface FreeStatus {
+  council_ready: boolean;
+  models: { id: string; available: boolean; cooldown: number; features: string[] }[];
+  openrouter: boolean;
+  quota: { remaining: number; limit: number; used: number } | null;
+}
+
 export interface ChatMessage {
   id: string;
   conversation_id: string;
@@ -168,6 +205,10 @@ export interface ChatMessage {
   latency_ms: number;
   total_tokens: number;
   meta?: {
+    free_task?: string;
+    free_route?: string;
+    council?: string[];
+    rating?: number;
     workspace_root?: string;
     tool_trace?: Array<{ step: number; tool: string; summary: string }>;
     pending_actions?: WorkspaceAction[];

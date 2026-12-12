@@ -183,6 +183,10 @@ class SmartCoreMetricsLogger(CustomLogger):
         self._db_path = db_path
         self._lock = threading.Lock()
 
+    @property
+    def db_path(self) -> Path:
+        return self._db_path or get_stats_db_path()
+
     def _record(self, event: dict[str, Any]) -> None:
         try:
             with self._lock:

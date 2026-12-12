@@ -44,7 +44,7 @@ class DiagnosticCheck:
     detail: str
 
 
-def _provider_probe_request(provider: str, api_key: str) -> urllib.request.Request | None:
+def provider_probe_request(provider: str, api_key: str) -> urllib.request.Request | None:
     """Build a lightweight authenticated GET request without placing keys in URLs."""
     if provider == "gemini":
         return urllib.request.Request(
@@ -66,7 +66,7 @@ def _provider_probe_request(provider: str, api_key: str) -> urllib.request.Reque
         )
     if provider == "openrouter":
         return urllib.request.Request(
-            "https://openrouter.ai/api/v1/auth/key",
+            "https://openrouter.ai/api/v1/key",
             headers={"Authorization": f"Bearer {api_key}"},
             method="GET",
         )
@@ -88,7 +88,7 @@ def probe_provider_key(
 ) -> DiagnosticCheck:
     """Probe provider API reachability and credential validity safely."""
     label = f"provider:{provider}" if key_index is None else f"provider:{provider}#{key_index}"
-    request = _provider_probe_request(provider, api_key)
+    request = provider_probe_request(provider, api_key)
     if request is None:
         return DiagnosticCheck(
             name=label,
@@ -100,6 +100,17 @@ def probe_provider_key(
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             code = getattr(response, "status", 200)
+            if provider == "deepseek":
+                balance_request = urllib.request.Request(
+                    "https://api.deepseek.com/user/balance",
+                    headers={"Authorization": f"Bearer {api_key}"},
+                )
+                with urllib.request.urlopen(balance_request, timeout=timeout) as balance:
+                    if json.loads(balance.read(65536)).get("is_available") is False:
+                        return DiagnosticCheck(
+                            name=label, status="warn",
+                            detail="DeepSeek accepted the key but the account has no available balance for chat.",
+                        )
             return DiagnosticCheck(
                 name=label,
                 status="ok",

@@ -8,6 +8,7 @@ from typing import Any
 import urllib.request
 
 from chat_engine import stream_chat_completion
+from free_catalog import FREE_MODEL
 from check_config import read_config
 from metrics_callback import SmartCoreMetricsLogger
 from studio_runtime import effective_env as _effective_env
@@ -168,6 +169,8 @@ def create_gateway_app(
                 name = str(dep["model_name"])
                 if name not in seen:
                     seen.append(name)
+        if FREE_MODEL not in seen:
+            seen.append(FREE_MODEL)
         studio_url = os.environ.get("SMARTCORE_STUDIO_URL", "").strip().rstrip("/")
         if studio_url:
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))

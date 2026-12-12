@@ -93,6 +93,41 @@ class WebBridgeUnitTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             asyncio.run(exercise(Path(folder)))
 
+    def test_closing_partial_reply_cancels_request_and_releases_tab(self) -> None:
+        async def exercise(root: Path) -> None:
+            manager = WebBridgeManager(
+                browser_manager=BrowserSessionManager(media_dir=root, profile_dir=root / "profile"),
+                config_path=root / "bridge.json",
+                project_root=root,
+            )
+            sent = []
+
+            class Socket:
+                async def send_json(self, packet):
+                    sent.append(packet)
+                    if packet["type"] == "prompt_request":
+                        manager.handle_ws_message("primary", {
+                            "type": "prompt_delta", "request_id": packet["request_id"], "content": "partial",
+                        })
+
+            await manager.register_connection("primary", Socket())
+            manager.handle_ws_message("primary", {"type": "register_tabs", "tabs": [
+                {"tab_id": "7", "url": "https://gemini.google.com/app"},
+            ]})
+            stream = manager.stream_prompt(
+                requested_model="bridge/ext:7", messages=[{"role": "user", "content": "test"}],
+            )
+            self.assertEqual((await anext(stream))["type"], "meta")
+            self.assertEqual(await asyncio.wait_for(anext(stream), 2), {"type": "delta", "content": "partial"})
+            await stream.aclose()
+            self.assertEqual(sent[1:], [{"type": "prompt_cancel", "request_id": sent[0]["request_id"]}])
+            self.assertFalse(manager._pending)
+            self.assertFalse(manager._lock_for("ext:7").locked())
+            self.assertEqual(manager._tabs["ext:7"].status, "ready")
+
+        with tempfile.TemporaryDirectory() as folder:
+            asyncio.run(exercise(Path(folder)))
+
     def test_detect_site_adapter_id(self) -> None:
         self.assertEqual(detect_site_adapter_id("https://chat.deepseek.com/a/chat/s/1"), "deepseek")
         self.assertEqual(detect_site_adapter_id("https://gemini.google.com/app"), "gemini")
@@ -239,11 +274,13 @@ class PlaywrightPersistentWebChatTests(unittest.TestCase):
                     <button type="button" id="send">Send</button></form>
                 """)
                 await page.evaluate("""() => {
+                    window.listeners = [];
+                    window.receive = (...args) => listeners.forEach(fn => fn(...args));
                     window.events = [];
                     window.submissions = [];
                     window.chrome = {
                       runtime: {
-                        onMessage: {addListener(fn) { window.receive = fn; }},
+                        onMessage: {addListener(fn) { listeners.push(fn); }},
                         sendMessage(msg) { events.push(msg); return Promise.resolve(); }
                       },
                       storage: {
@@ -264,7 +301,19 @@ class PlaywrightPersistentWebChatTests(unittest.TestCase):
                     document.getElementById('send').onclick = submit;
                     textarea.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') submit(); });
                 }""")
-                await page.add_script_tag(path=ROOT / "extension" / "bridge_content.js")
+                extension = ROOT / "extension"
+                manifest = json.loads((extension / "manifest.json").read_text(encoding="utf-8"))
+                scripts = manifest["content_scripts"][0]["js"]
+                for _ in range(2):
+                    for script in scripts:
+                        await page.add_script_tag(path=extension / script)
+                self.assertEqual(await page.evaluate("listeners.length"), 2)
+                context = await page.evaluate("""() => {
+                    let result;
+                    receive({type: 'get_page_context'}, {}, ctx => { result = ctx; });
+                    return result;
+                }""")
+                self.assertIn("A prior answer", context["page_text"])
                 await page.evaluate("""() => receive({type: 'bridge_run_prompt', request_id: 'vision',
                     prompt: 'Inspect the screenshot', timeout_ms: 10000,
                     adapter: {input_selectors: ['#prompt'], send_selectors: ['#send'], response_selectors: ['.reply']},
