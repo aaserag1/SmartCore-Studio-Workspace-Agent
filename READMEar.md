@@ -91,6 +91,20 @@ flowchart TD
 
 كل حاجة مربوطة بـ loopback (`127.0.0.1`) افتراضياً. SmartCore بيحسن الاعتمادية، بس ما يقدرش يضمن التوفر: ده معتمد على شبكتك وحسابات المزودين والحصص والنماذج اللي ظبطتها.
 
+## SmartCore Free
+
+اختار **محلي داخل Studio · Qwen3 1.7B** لتشغيل المحادثة على جهازك. من لوحة النموذج تقدر تستورد الملف الموجود بعد التحقق من بصمته أو تنزّله. إصدارات ويندوز x64 اللي فيها المحرّك المضمّن بتحمّل النموذج عند أول طلب، وSmartCore Free يقدر يستخدمه كبديل محلي.
+
+لبناء نسخة ويندوز، شغّل `scripts/package-local-inference.ps1` وأضف مجلد المحرّك الناتج باسم `local-inference` بجانب `smartcore-backend.exe`. ملفات النموذج بتتخزن في مجلد بيانات Studio.
+
+اختار **SmartCore Free** من قائمة النماذج في الشات. أضف مفتاح OpenRouter في خزنة المفاتيح أو شغّل Ollama بنموذج محادثة مثبّت محليًا على `127.0.0.1:11434`. الشات بيشتغل حتى لو البوابة مقفولة. للربط ببرنامج تاني استخدم المعرّف `smartcore-free` والمفتاح الرئيسي المحلي مع `/v1/chat/completions` في Studio أو بوابة الديسكتوب المدمجة. المعرّف ده مستقل عن إعدادات LiteLLM المنفصلة.
+
+- المحرك بيرتّب النماذج حسب نوع المهمة والقدرات والسرعة ونجاح الردود وتقييماتك المحلية. تحليل الصور يحتاج نموذج بيدعم الصور. تقدر تغيّر تقييمك أو تلغيه، وبيأثر على ترتيب المهام المشابهة.
+- لو فيه مفتاح OpenRouter، سياق المحادثة ممكن يتبعت للنماذج المجانية هناك أولًا. المحرك بيستخدم المفتاح الرئيسي للمزوّد، وبيراجع [الكتالوج المجاني](https://openrouter.ai/docs/guides/routing/routers/free-router) كل خمس دقايق أثناء الاستخدام، وبيحط سقف صفر لسعر الإدخال والإخراج والطلب. الشريط بيعرض [الحصة اليومية](https://openrouter.ai/docs/api/reference/limits) لما تكون متاحة. حالة التوفر مبنية على الكتالوج وفترة الانتظار من غير إرسال طلب تجريبي لكل نموذج.
+- قبل أول جزء من الرد، الشات العادي ممكن يجرّب لحد ٣ مسارات على OpenRouter ومسارين محليين. عند تقييد الحساب، المحرك بيوقف المحاولات الخارجية مؤقتًا. لو الرد بدأ مش بيعيد الطلب. المحرك ما بينزّلش نماذج، وما بيحوّلش لمدفوع، وما بيولّدش صور. الأدوات الخارجية ممكن يكون ليها تكلفة مستقلة.
+- **مجلس النماذج** بيحتاج موافقة لكل رسالة في شات بدون أدوات. بيشارك سياق المحادثة والمسودات بين ٣ نماذج متاحة على الأقل، في ٤ طلبات للتحليل والصياغة والمراجعة وتجميع الإجابة. بيتوقف عند حدوث خطأ، ومش بينفّذ أوامر.
+- في شات SmartCore Free من غير مشروع أو أدوات، افتح **نماذج مجانية فقط** لتفعيل Kilo أو AI Horde للرسالة الحالية. المسارات العامة دي بتشتغل بدون مفاتيح حساب، والمحرك بيجرّبها بعد OpenRouter وقبل النموذج المحلي. المزود المختار ممكن يستقبل نص المحادثة. AI Horde بيعتمد على أجهزة متطوعين ووقت الرد ممكن يطول.
+
 ## البدء السريع
 
 ### 1. الاستنساخ والتثبيت
@@ -256,18 +270,39 @@ python scripts/check_config.py config.yaml --env-file .env --check-env
 ├── app/                  # Studio web UI (React + TypeScript + Vite, Arabic RTL / English LTR)
 │   └── src/
 │       ├── components/   # Dashboard, Chat, Key Vault, Browser, Computer Use, Media, …
+│       │   ├── chat/     # Messages, history, approvals, model routing and commands
+│       │   └── mcp/      # Server editor, launch preview and tool controls
 │       ├── api.ts        # HTTP API client for the Studio backend
 │       └── i18n.ts       # Arabic/English strings
 ├── desktop/              # Electron shell (tray, Windows packaging via build-win.ps1)
 ├── extension/            # Chrome/Edge MV3 side-panel companion + Web Chat Bridge
+│   ├── bridge_content.js # Prompt submission and response streaming
+│   └── page_companion.js # Page context and floating assistant
 ├── scripts/              # Python backend and tooling
 │   ├── start_proxy.py    # Gateway launcher (--init / --doctor / --stats / --preset)
 │   ├── studio_api.py     # Studio backend (FastAPI app composition)
 │   ├── studio_*_routes.py# Focused route modules (chat, workspace, browser, media, …)
-│   ├── workspace_agent.py# Sandboxed workspace explorer + approval queue
-│   ├── browser_agent.py  # Playwright browser agent
-│   ├── computer_agent.py # Computer-use agent
-│   ├── web_bridge.py     # Extension bridge manager
+│   ├── workspace_agent.py    # Workspace chat loop
+│   ├── workspace_files.py    # Path checks, tree, search, reads and diff previews
+│   ├── workspace_actions.py  # Folder history and approval queue for edits and commands
+│   ├── browser_agent.py      # AI browser task loop
+│   ├── browser_session.py    # Playwright sessions and page operations
+│   ├── browser_chat.py       # Persistent chat prompts, attachments and replies
+│   ├── browser_paths.py      # Profile paths and URL validation
+│   ├── mcp_client.py         # MCP server management and tool approvals
+│   ├── mcp_config.py         # Configuration and trusted launch definitions
+│   ├── mcp_connection.py     # Local and remote MCP sessions
+│   ├── mcp_tools.py          # Tool schemas and output formatting
+│   ├── computer_agent.py     # Computer chat loop
+│   ├── computer_actions.py   # Approval, persistence and cancellation
+│   ├── computer_commands.py  # Terminal and application launcher
+│   ├── computer_desktop.py   # Screenshots, mouse and keyboard
+│   ├── computer_paths.py     # OS path checks
+│   ├── computer_system.py    # System info, processes and directory listings
+│   ├── web_bridge.py         # Extension and Playwright chat sessions
+│   ├── bridge_adapters.py    # Website selectors and sign-in detection
+│   ├── bridge_config.py      # Pairing and bridge settings
+│   ├── bridge_prompt.py      # Conversation context and screenshots
 │   ├── media_studio.py   # Image/Video Studio (BYOK)
 │   ├── presets.py        # Routing presets (default / free-tier / coding)
 │   ├── check_config.py   # Config validation

@@ -9,12 +9,16 @@ from typing import Any, Callable
 
 from browser_agent import run_ai_browser_task
 from chat_engine import ChatStore
+from free_catalog import FREE_MODEL, key_for
+from free_engine import plan
+from free_state import FreeState
+from local_inference import LOCAL_MODEL, LocalInference
 from computer_agent import ComputerUseManager, run_computer_chat_turn
 from mcp_agent import prepare_mcp_context, run_mcp_chat_turn
 from mcp_client import McpManager
 from media_studio import MediaStore, generate_image
 from skills import Skill, SkillRegistry, parse_invocation, render_skill_prompt
-from studio_models import ChatCreateBody, ChatMessageBody
+from studio_models import ChatCreateBody, ChatMessageBody, FreeRatingBody
 from studio_runtime import GatewayProcessManager, effective_env as _effective_env
 from workspace_agent import WorkspaceManager, run_workspace_chat_turn, validate_workspace_root
 
@@ -33,11 +37,14 @@ def create_chat_router(
     _route_chat_turn: Callable[..., Any],
     skill_registry: SkillRegistry | None = None,
     mcp_manager: McpManager | None = None,
+    free_state: FreeState | None = None,
+    local_runtime: LocalInference | None = None,
 ) -> Any:
     from fastapi import APIRouter, HTTPException
     from fastapi.responses import StreamingResponse
 
     router = APIRouter()
+    routing = free_state or FreeState()
     active_resumptions: set[str] = set()
     terminal_approvals: dict[str, asyncio.Task[dict[str, Any]]] = {}
 
@@ -71,6 +78,38 @@ def create_chat_router(
             update["allow_workspace_mutations"] = False
         return body.model_copy(update=update) if update else body
 
+    @router.get("/api/free/status")
+    def free_status() -> dict[str, Any]:
+        return plan(key_for(_effective_env(env_file)), routing, "chat", local_runtime)[1]
+
+    @router.get("/api/local-model")
+    def local_model_status() -> dict[str, Any]:
+        if local_runtime is None:
+            raise HTTPException(status_code=503, detail="Local runtime unavailable.")
+        return local_runtime.status()
+
+    @router.post("/api/local-model")
+    def install_local_model() -> dict[str, Any]:
+        if local_runtime is None:
+            raise HTTPException(status_code=503, detail="Local runtime unavailable.")
+        try:
+            local_runtime.install()
+        except ValueError as exc:
+            raise HTTPException(status_code=503, detail="Local runtime is missing from this Studio build.") from exc
+        return local_runtime.status()
+
+    @router.put("/api/chats/{conv_id}/messages/{message_id}/rating")
+    def rate_message(conv_id: str, message_id: str, body: FreeRatingBody) -> dict[str, int]:
+        conv = chat_store.get_conversation(conv_id)
+        msg = next((m for m in (conv or {}).get("messages", []) if m["id"] == message_id), None)
+        if not msg or msg["role"] != "assistant" or msg["model_requested"] != FREE_MODEL:
+            raise HTTPException(status_code=404, detail="Free Engine answer not found.")
+        meta = msg["meta"]
+        if not meta.get("free_route") or not meta.get("free_task") or meta.get("council"):
+            raise HTTPException(status_code=400, detail="This answer cannot be rated individually.")
+        routing.rate(message_id, meta["free_route"], meta["free_task"], body.rating)
+        return {"rating": body.rating}
+
     @router.get("/api/chats")
     def api_list_chats() -> dict[str, Any]:
         return {"conversations": chat_store.list_conversations()}
@@ -85,6 +124,10 @@ def create_chat_router(
         conv = chat_store.get_conversation(conv_id)
         if conv is None:
             raise HTTPException(status_code=404, detail="Conversation not found.")
+        ratings = routing.ratings([m["id"] for m in conv["messages"] if m["meta"].get("free_route")])
+        for msg in conv["messages"]:
+            if msg["id"] in ratings:
+                msg["meta"]["rating"] = ratings[msg["id"]]
         return conv
 
     @router.delete("/api/chats/{conv_id}")
@@ -131,7 +174,7 @@ def create_chat_router(
             routing = origin_meta.get("agent_routing") or {}
             bridge_model = str(origin.get("model_used") or "")
             body = body.model_copy(update={
-                "model": bridge_model if bridge_model.startswith("bridge/") else origin["model_requested"],
+                "model": bridge_model if bridge_model.startswith("bridge/") and origin["model_requested"] != FREE_MODEL else origin["model_requested"],
                 "preferred_provider": routing.get("preferred_provider", body.preferred_provider),
                 "preferred_key_index": routing.get("preferred_key_index", body.preferred_key_index),
                 "use_browser": False,
@@ -153,6 +196,14 @@ def create_chat_router(
         if not text:
             raise HTTPException(status_code=400, detail="Message content cannot be empty.")
 
+        if body.model == FREE_MODEL and not resume_id and text.startswith("/image "):
+            raise HTTPException(status_code=400, detail="Image generation is disabled in SmartCore Free.")
+        if body.free_council and (
+            body.model != FREE_MODEL or resume_id or body.use_browser or body.use_computer or
+            body.workspace_root or body.mcp_servers or text.startswith("/")
+        ):
+            raise HTTPException(status_code=400, detail="AI Council only accepts plain SmartCore Free chat turns.")
+
         skill: Skill | None = None
         skill_args = ""
         invocation = None if resume_id else parse_invocation(text)
@@ -162,6 +213,13 @@ def create_chat_router(
                 skill_args = invocation[1]
                 body = apply_skill_routing(body, skill)
         skill_prompt = render_skill_prompt(skill, skill_args) if skill else ""
+        if body.free_public_providers and (
+            body.model != FREE_MODEL or body.free_council or resume_id or skill
+            or body.use_computer or body.use_browser or body.workspace_root or body.mcp_servers or text.startswith("/")
+        ):
+            raise HTTPException(status_code=400, detail="Public free providers can only be used for plain SmartCore Free chat.")
+        if body.model == LOCAL_MODEL and (body.use_browser or text.startswith(("/image ", "/web "))):
+            raise HTTPException(status_code=400, detail="Studio Local supports local chat, not web or image generation.")
 
         # Auto-title new conversations from the first user prompt
         if not conv["messages"] and conv["title"] in ("New Chat", "محادثة جديدة"):
@@ -227,7 +285,7 @@ def create_chat_router(
             )) as turn:
                 async for event in turn:
                     model = event.get("model_used")
-                    if event["type"] == "meta" and isinstance(model, str) and model.startswith("bridge/"):
+                    if agent_model != FREE_MODEL and event["type"] == "meta" and isinstance(model, str) and model.startswith("bridge/"):
                         agent_model = model
                     yield event
 
@@ -388,6 +446,8 @@ def create_chat_router(
                 preferred_provider=body.preferred_provider,
                 preferred_key_index=body.preferred_key_index,
                 temperature=body.temperature,
+                **({"free_council": True} if body.free_council else {}),
+                **({"free_public_providers": tuple(body.free_public_providers)} if body.free_public_providers else {}),
             ):
                 yield event
 

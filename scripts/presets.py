@@ -78,7 +78,7 @@ PRESETS: dict[str, PresetDefinition] = {
                 _deployment("groq-fast", "groq/llama-3.3-70b-versatile", "GROQ_API_KEY"),
                 _deployment(
                     "openrouter-free",
-                    "openrouter/meta-llama/llama-3.3-70b-instruct:free",
+                    "openrouter/openrouter/free",
                     "OPENROUTER_API_KEY",
                 ),
                 _deployment("deepseek-chat", "deepseek/deepseek-chat", "DEEPSEEK_API_KEY"),

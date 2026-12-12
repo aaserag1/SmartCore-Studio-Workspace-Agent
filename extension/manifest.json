@@ -40,7 +40,7 @@
   "content_scripts": [
     {
       "matches": ["<all_urls>"],
-      "js": ["bridge_content.js"],
+      "js": ["bridge_content.js", "page_companion.js"],
       "run_at": "document_idle"
     }
   ]

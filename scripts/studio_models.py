@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 try:
     from pydantic import BaseModel, Field
@@ -35,6 +35,7 @@ class KeyProbeBody(BaseModel):
     provider: str
     env_var: str
     index: int = Field(default=1, ge=1)
+    generate: bool = Field(default=False, strict=True)
 
 
 class PresetApplyBody(BaseModel):
@@ -57,6 +58,8 @@ class ChatCreateBody(BaseModel):
 
 class ChatMessageBody(BaseModel):
     content: str
+    free_council: bool = Field(default=False, strict=True)
+    free_public_providers: list[Literal["kilo", "horde"]] = Field(default_factory=list, max_length=2)
     resume_action_id: str | None = None
     model: str = "smart-core"
     preferred_provider: str | None = None
@@ -68,6 +71,10 @@ class ChatMessageBody(BaseModel):
     workspace_root: str | None = None
     allow_workspace_mutations: bool = True
     mcp_servers: list[str] | None = Field(default=None, max_length=12)
+
+
+class FreeRatingBody(BaseModel):
+    rating: int = Field(ge=-1, le=1, strict=True)
 
 
 class BrowserNavigateBody(BaseModel):

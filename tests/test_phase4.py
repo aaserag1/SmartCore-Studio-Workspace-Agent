@@ -78,6 +78,35 @@ class WorkspaceSandboxUnitTests(unittest.TestCase):
             self.assertEqual(len(search_res["matches"]), 1)
             self.assertEqual(search_res["matches"][0]["path"], "src/app.py")
 
+    def test_tree_and_search_filter_protected_and_external_link_targets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "workspace"
+            root.mkdir()
+            (root / "visible.txt").write_text("marker", encoding="utf-8")
+            for name, target in (
+                ("outside", root.parent / "other"),
+                ("hidden", root / ".SSH"),
+                ("allowed", root / "src"),
+            ):
+                target.mkdir()
+                (target / "data.txt").write_text("marker", encoding="utf-8")
+                link = root / name
+                if sys.platform == "win32":
+                    # Junctions do not require Developer Mode on Windows.
+                    import _winapi
+                    _winapi.CreateJunction(str(target), str(link))
+                else:
+                    link.symlink_to(target, target_is_directory=True)
+                if name != "allowed":
+                    with self.assertRaises(ValueError):
+                        read_workspace_file(root, f"{name}/data.txt")
+
+            tree = list_workspace_tree(root)
+            files = ["allowed/data.txt", "src/data.txt", "visible.txt"]
+            self.assertCountEqual([item["path"] for item in tree["entries"]], ["allowed", "src", *files])
+            results = search_workspace_text(root, "marker")
+            self.assertCountEqual([item["path"] for item in results["matches"]], files)
+
     def test_propose_approve_edit_and_reject_command(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp) / "proj"

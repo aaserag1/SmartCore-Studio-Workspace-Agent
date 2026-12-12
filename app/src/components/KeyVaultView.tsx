@@ -13,7 +13,8 @@ import {
   Trash2,
 } from "lucide-react";
 import { api } from "../api";
-import type { DoctorCheck, KeyInventoryResponse, Language, PresetItem } from "../types";
+import type { KeyHealth, KeyInventoryResponse, Language, PresetItem, ProviderKeys } from "../types";
+import { KeyDiagnostic } from "./keyVault/KeyDiagnostic";
 import { Panel } from "./ui";
 
 interface KeyVaultViewProps {
@@ -23,6 +24,8 @@ interface KeyVaultViewProps {
   presets: PresetItem[];
   activePreset: string;
   onRefresh: () => void;
+  onInventoryChange: (inventory: KeyInventoryResponse) => void;
+  onTryModel: (model: string) => void;
 }
 
 export function KeyVaultView({
@@ -32,11 +35,13 @@ export function KeyVaultView({
   presets,
   activePreset,
   onRefresh,
+  onInventoryChange,
+  onTryModel,
 }: KeyVaultViewProps) {
   const [showMaster, setShowMaster] = useState(false);
   const [copiedMaster, setCopiedMaster] = useState(false);
   const [draftInputs, setDraftInputs] = useState<Record<string, string>>({});
-  const [probeResults, setProbeResults] = useState<Record<string, DoctorCheck>>({});
+  const [probeResults, setProbeResults] = useState<Record<string, KeyHealth>>({});
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -67,9 +72,15 @@ export function KeyVaultView({
     setBusyKey(envVar);
     setError(null);
     try {
-      await api.addKeys(envVar, raw);
+      const previousCount = inventory?.providers.find((p) => p.env_var === envVar)?.key_count ?? 0;
+      const updated = await api.addKeys(envVar, raw);
+      onInventoryChange(updated);
       setDraftInputs((prev) => ({ ...prev, [envVar]: "" }));
       onRefresh();
+      const provider = updated.providers.find((p) => p.env_var === envVar);
+      if (provider) {
+        for (const key of provider.keys.slice(previousCount)) await probeSlot(provider, key.index);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to add API key.");
     } finally {
@@ -77,15 +88,38 @@ export function KeyVaultView({
     }
   };
 
-  const handleProbe = async (provider: string, envVar: string, index: number) => {
-    const id = `${envVar}:${index}`;
-    setBusyKey(id);
+  const probeSlot = async ({ provider, env_var }: ProviderKeys, index: number, generate = false) => {
+    const id = `${env_var}:${index}`;
+    try {
+      const result = await api.probeKey(provider, env_var, index, generate);
+      setProbeResults((prev) => ({ ...prev, [id]: result }));
+    } catch {
+      setProbeResults((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+      setError(t.keyScanError);
+    }
+  };
+
+  const handleProbe = async (provider: ProviderKeys, index: number, generate = false) => {
+    setBusyKey(`${provider.env_var}:${index}`);
     setError(null);
     try {
-      const result = await api.probeKey(provider, envVar, index);
-      setProbeResults((prev) => ({ ...prev, [id]: result }));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to probe API key.");
+      await probeSlot(provider, index, generate);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleScanAll = async () => {
+    setBusyKey("scan");
+    setError(null);
+    try {
+      for (const provider of inventory?.providers ?? []) {
+        for (const key of provider.keys) await probeSlot(provider, key.index);
+      }
     } finally {
       setBusyKey(null);
     }
@@ -95,7 +129,8 @@ export function KeyVaultView({
     setBusyKey(`${envVar}:promote:${index}`);
     setError(null);
     try {
-      await api.promoteKey(envVar, index);
+      onInventoryChange(await api.promoteKey(envVar, index));
+      setProbeResults({});
       onRefresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to promote key.");
@@ -108,7 +143,8 @@ export function KeyVaultView({
     setBusyKey(`${envVar}:remove:${index}`);
     setError(null);
     try {
-      await api.removeKey(envVar, index);
+      onInventoryChange(await api.removeKey(envVar, index));
+      setProbeResults({});
       onRefresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to remove key.");
@@ -168,7 +204,7 @@ export function KeyVaultView({
             </button>
             <button
               onClick={() => void handleRotateMaster()}
-              disabled={busyKey === "master"}
+              disabled={busyKey !== null}
               className="inline-flex items-center gap-1.5 rounded-xl bg-slate-800 px-3 py-2 text-xs font-medium text-amber-300 ring-1 ring-amber-500/30 hover:bg-slate-700"
             >
               <RefreshCw className="h-3.5 w-3.5" />
@@ -178,7 +214,16 @@ export function KeyVaultView({
         </div>
       </Panel>
 
-      <div className="grid gap-4 md:grid-cols-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-sm font-semibold text-fg">{t.keyDiagnosticsTitle}</h2>
+        <button type="button" onClick={() => void handleScanAll()}
+          disabled={busyKey !== null || !inventory?.providers.some((provider) => provider.configured)}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-line px-3 py-2 text-xs text-fg hover:bg-surface-2 disabled:opacity-50">
+          <RefreshCw className={`h-3.5 w-3.5 ${busyKey === "scan" ? "animate-spin" : ""}`} />
+          {busyKey === "scan" ? t.keyScanning : t.keyScanAll}
+        </button>
+      </div>
+      <div className="grid gap-4 md:grid-cols-2" aria-busy={busyKey === "scan"}>
         {(inventory?.providers ?? []).map((provider) => (
           <div
             key={provider.env_var}
@@ -195,17 +240,29 @@ export function KeyVaultView({
                     </p>
                   </div>
                 </div>
-                <span
-                  className={`rounded-full px-2.5 py-0.5 text-xs font-medium ${
-                    provider.configured
-                      ? "bg-emerald-500/15 text-emerald-300"
-                      : "bg-slate-800 text-slate-400"
-                  }`}
-                >
-                  {provider.key_count} key(s)
+                <span className="rounded-full bg-slate-800 px-2.5 py-0.5 text-xs font-medium text-slate-300">
+                  {provider.key_count} {t.keySaved}
                 </span>
               </div>
 
+              {inventory?.chat_models?.some(({ provider: id }) => id === provider.provider) && (
+                <div className="mb-3 space-y-2">
+                  <p className="text-xs text-fg-muted">
+                    {provider.provider === "openrouter" ? t.studioFreeModels : t.studioModelsGroup}
+                  </p>
+                  {provider.provider === "groq" && <p className="text-xs text-fg-muted">{t.groqPlanNotice}</p>}
+                  <div className="max-h-64 space-y-2 overflow-y-auto">
+                    {inventory.chat_models.filter(({ provider: id }) => id === provider.provider).map(({ id, model }) => (
+                      <div key={id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line px-3 py-2">
+                        <bdi className="font-mono text-xs">{model === "openrouter/free" ? t.openRouterFreeAuto : model}</bdi>
+                        <button type="button" className="text-xs font-semibold text-accent hover:underline" onClick={() => onTryModel(id)}>
+                          {t.studioTryModel}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
               {provider.keys.length === 0 ? (
                 <p className="mb-3 rounded-xl border border-dashed border-slate-800 py-4 text-center text-xs text-slate-500">
                   {t.noKeysWarn}
@@ -219,7 +276,7 @@ export function KeyVaultView({
                         key={slot.index}
                         className="rounded-xl border border-slate-800 bg-slate-950/80 px-3 py-2"
                       >
-                        <div className="flex items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex items-center gap-2">
                             <span className="text-xs text-slate-400">#{slot.index}</span>
                             <code className="text-xs text-slate-200">{slot.masked}</code>
@@ -229,20 +286,27 @@ export function KeyVaultView({
                               </span>
                             )}
                           </div>
-                          <div className="flex items-center gap-1">
+                          <div className="flex flex-wrap items-center gap-1">
                             <button
-                              onClick={() =>
-                                void handleProbe(provider.provider, provider.env_var, slot.index)
-                              }
-                              disabled={busyKey === `${provider.env_var}:${slot.index}`}
+                              onClick={() => void handleProbe(provider, slot.index)}
+                              disabled={busyKey !== null}
                               className="rounded-lg border border-slate-700 px-2 py-1 text-[11px] text-cyan-300 hover:bg-slate-800"
                             >
-                              {t.testKey}
+                              {busyKey === `${provider.env_var}:${slot.index}` ? t.keyScanning : t.testKey}
                             </button>
+                            {provider.provider === "openrouter" && (
+                              <button type="button" onClick={() => void handleProbe(provider, slot.index, true)}
+                                disabled={busyKey !== null}
+                                title={t.keyTestReplyHint}
+                                className="rounded-lg border border-slate-700 px-2 py-1 text-[11px] text-accent hover:bg-slate-800 disabled:opacity-50">
+                                {t.keyTestReply}
+                              </button>
+                            )}
                             {slot.index > 1 && (
                               <button
                                 onClick={() => void handlePromoteKey(provider.env_var, slot.index)}
                                 title={t.promoteKey}
+                                disabled={busyKey !== null}
                                 className="rounded-lg border border-slate-700 p-1 text-slate-300 hover:bg-slate-800"
                               >
                                 <ArrowUp className="h-3.5 w-3.5" />
@@ -251,25 +315,14 @@ export function KeyVaultView({
                             <button
                               onClick={() => void handleRemoveKey(provider.env_var, slot.index)}
                               title={t.removeKey}
+                              disabled={busyKey !== null}
                               className="rounded-lg border border-slate-700 p-1 text-rose-400 hover:bg-rose-500/10"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                             </button>
                           </div>
                         </div>
-                        {probe && (
-                          <div
-                            className={`mt-1.5 text-[11px] ${
-                              probe.status === "ok"
-                                ? "text-emerald-400"
-                                : probe.status === "warn"
-                                ? "text-amber-300"
-                                : "text-rose-400"
-                            }`}
-                          >
-                            {probe.detail}
-                          </div>
-                        )}
+                        {probe && <KeyDiagnostic report={probe} t={t} lang={lang} />}
                       </div>
                     );
                   })}
@@ -292,7 +345,7 @@ export function KeyVaultView({
               />
               <button
                 onClick={() => void handleAddKey(provider.env_var)}
-                disabled={busyKey === provider.env_var}
+                disabled={busyKey !== null || !(draftInputs[provider.env_var] ?? "").trim()}
                 className="inline-flex items-center gap-1 rounded-xl bg-emerald-500 px-3 py-2 text-xs font-medium text-slate-950 hover:bg-emerald-400"
               >
                 <Plus className="h-3.5 w-3.5" />
@@ -345,7 +398,7 @@ export function KeyVaultView({
                 </div>
                 <button
                   onClick={() => void handleApplyPreset(preset.name)}
-                  disabled={isActive || busyKey === `preset:${preset.name}`}
+                  disabled={isActive || busyKey !== null}
                   className="mt-4 w-full rounded-xl border border-slate-700 bg-slate-900 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50"
                 >
                   {isActive ? t.activePreset : t.applyPreset}

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from chat_engine import ChatStore
+from free_catalog import FREE_MODEL
 from check_config import read_config
 from studio_gateway_api import openai_completions_response as _openai_completions_response
 from studio_models import (
@@ -305,6 +306,8 @@ def create_bridge_router(
                 name = str(dep["model_name"])
                 if name not in seen:
                     seen.append(name)
+        if FREE_MODEL not in seen:
+            seen.append(FREE_MODEL)
         for bm in bridge_manager.get_available_bridge_models():
             if bm not in seen:
                 seen.append(bm)

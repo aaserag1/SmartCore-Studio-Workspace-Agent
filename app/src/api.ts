@@ -9,7 +9,7 @@ import type {
   ComputerStatusResponse,
   ConversationDetail,
   ConversationSummary,
-  DoctorCheck,
+  KeyHealth,
   DoctorResponse,
   GatewayStatus,
   HealthResponse,
@@ -134,6 +134,13 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  freeStatus: () => requestJson<import("./types").FreeStatus>("/api/free/status"),
+  localModel: () => requestJson<import("./types").LocalModelStatus>("/api/local-model"),
+  installLocalModel: () => requestJson<import("./types").LocalModelStatus>("/api/local-model", { method: "POST" }),
+  rateAnswer: (chat: string, message: string, rating: number) =>
+    requestJson<{ rating: number }>(`/api/chats/${encodeURIComponent(chat)}/messages/${encodeURIComponent(message)}/rating`, {
+      method: "PUT", body: JSON.stringify({ rating }),
+    }),
   health: () => requestJson<HealthResponse>("/api/health"),
   capabilities: () =>
     requestJson<{ phase: number; modules: CapabilityModule[] }>("/api/capabilities"),
@@ -172,10 +179,10 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ env_var, index }),
     }),
-  probeKey: (provider: string, env_var: string, index: number) =>
-    requestJson<DoctorCheck>("/api/keys/probe", {
+  probeKey: (provider: string, env_var: string, index: number, generate = false) =>
+    requestJson<KeyHealth>("/api/keys/probe", {
       method: "POST",
-      body: JSON.stringify({ provider, env_var, index }),
+      body: JSON.stringify({ provider, env_var, index, generate }),
     }),
   rotateMasterKey: () =>
     requestJson<KeyInventoryResponse>("/api/keys/master/rotate", { method: "POST" }),
@@ -226,6 +233,8 @@ export const api = {
     payload: {
       content: string;
       resume_action_id?: string;
+      free_council?: boolean;
+      free_public_providers?: import("./types").PublicFreeProvider[];
       model: string;
       preferred_provider?: string | null;
       preferred_key_index?: number | null;

@@ -36,6 +36,9 @@ from computer_agent import (  # noqa: E402
     get_computer_state_path,
 )
 from chat_engine import ChatStore, stream_chat_completion  # noqa: E402
+from free_catalog import FREE_MODEL
+from free_state import FreeState
+from local_inference import LocalInference
 from check_config import ensure_env_file, load_env_file, read_config  # noqa: E402
 from media_studio import (  # noqa: E402
     MediaStore,
@@ -131,6 +134,7 @@ def create_app(
     )
     gateway._host = str(initial_settings.get("host") or "127.0.0.1")
     gateway._port = int(initial_settings.get("port") or 4000)
+    local_runtime = LocalInference(project_root)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -154,8 +158,10 @@ def create_app(
         await mcp_manager.shutdown()
         await browser_manager.close(include_persistent=True)
         gateway.stop()
+        await asyncio.to_thread(local_runtime.close)
 
     atexit.register(gateway.stop)
+    atexit.register(local_runtime.close)
 
     app = FastAPI(title="SmartCore Studio API", version="2.0.0", lifespan=lifespan)
     studio_api_token = secrets.token_urlsafe(32)
@@ -285,8 +291,12 @@ def create_app(
         preferred_provider: str | None = None,
         preferred_key_index: int | None = None,
         temperature: float = 0.7,
+        free_council: bool = False,
+        free_public_providers: tuple[str, ...] = (),
     ):
-        is_bridge = requested_model.startswith("bridge/") or preferred_provider == "web_bridge"
+        is_bridge = requested_model.startswith("bridge/") or (
+            requested_model != FREE_MODEL and not requested_model.startswith("studio/") and preferred_provider == "web_bridge"
+        )
         if is_bridge:
             bridge_model = requested_model if requested_model.startswith("bridge/") else "bridge/auto"
             async with aclosing(bridge_manager.stream_prompt(
@@ -308,12 +318,17 @@ def create_app(
             preferred_key_index=preferred_key_index,
             temperature=temperature,
             stats_logger=stats_logger,
+            free_council=free_council,
+            free_public_providers=free_public_providers,
+            local_runtime=local_runtime,
         ):
             yield event
 
     app.include_router(
         create_chat_router(
             chat_store,
+            free_state=FreeState(stats_logger.db_path),
+            local_runtime=local_runtime,
             gateway=gateway,
             browser_manager=browser_manager,
             media_store=media_store,
@@ -386,7 +401,7 @@ def create_app(
             "gateway": gateway.status(),
             "active_preset": _active_preset_name(config),
             "settings": settings,
-            "models": list(dict.fromkeys([*cfg_models, *bridge_models])),
+            "models": list(dict.fromkeys([*cfg_models, *bridge_models, FREE_MODEL])),
             "bridge_models": bridge_models,
         }
 
@@ -398,6 +413,7 @@ def create_app(
                 {"id": "gateway", "name": "LiteLLM OpenAI Gateway", "status": "ready"},
                 {"id": "multi_key", "name": "Multi-Key Pool & Auto Fallback", "status": "ready"},
                 {"id": "chat", "name": "Built-in Multi-Model Chat", "status": "ready"},
+                {"id": "free_engine", "name": "SmartCore Free", "status": "ready"},
                 {"id": "workspace_agent", "name": "Local Workspace Folder & Approval Agent", "status": "ready"},
                 {"id": "computer_use", "name": "Computer Use, Terminal & App Control", "status": "ready"},
                 {"id": "integrations", "name": "IDE & Client Integrations", "status": "ready"},

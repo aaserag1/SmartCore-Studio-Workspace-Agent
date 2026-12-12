@@ -19,487 +19,30 @@ Security model:
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import os
-import re
-import threading
 import time
 import uuid
-from contextlib import AsyncExitStack
-from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-SERVER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
-ENV_REF_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
-TRANSPORTS = ("stdio", "http", "sse")
+from mcp_config import (
+    ENV_REF_RE, MAX_CALL_TIMEOUT_S, SERVER_NAME_RE, TRANSPORTS,
+    McpConfigStore, McpError, launch_fingerprint, normalize_server_config, parse_import_payload, resolve_env_refs,
+)
+from mcp_connection import CLIENT_NAME, McpConnection, _now, describe_exception, mcp_available
+from mcp_tools import MAX_RESULT_CHARS, McpTool, _clip, format_call_result, tool_from_listing
+
+__all__ = [
+    "McpConfigStore", "McpError", "McpManager", "McpTool", "describe_exception", "format_call_result",
+    "launch_fingerprint", "mcp_available", "normalize_server_config", "parse_import_payload",
+    "resolve_env_refs", "tool_from_listing", "CLIENT_NAME", "CONNECT_TIMEOUT_S", "DEFAULT_CALL_TIMEOUT_S",
+    "ENV_REF_RE", "ERROR_RETRY_AFTER_S", "MAX_CALL_TIMEOUT_S", "MAX_RESULT_CHARS", "SERVER_NAME_RE", "TRANSPORTS",
+]
+
 CONNECT_TIMEOUT_S = 45.0
 DEFAULT_CALL_TIMEOUT_S = 120.0
-MAX_CALL_TIMEOUT_S = 900.0
 ERROR_RETRY_AFTER_S = 20.0
-MAX_RESULT_CHARS = 12000
-CLIENT_NAME = "smartcore-studio"
-
-
-class McpError(RuntimeError):
-    """User-facing MCP failure (bad config, connection error, tool failure)."""
-
-
-def mcp_available() -> bool:
-    try:
-        import mcp  # noqa: F401
-    except ImportError:
-        return False
-    return True
-
-
-def _now() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
-def describe_exception(exc: BaseException) -> str:
-    """Flatten anyio exception groups into the first meaningful message."""
-    while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
-        exc = exc.exceptions[0]
-    text = str(exc).strip()
-    return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
-
-
-# -- config ---------------------------------------------------------------------
-
-
-def _str_map(raw: Any, field_name: str) -> dict[str, str]:
-    if raw is None:
-        return {}
-    if not isinstance(raw, dict):
-        raise ValueError(f"`{field_name}` must be an object of string values.")
-    return {str(k): str(v) for k, v in raw.items()}
-
-
-def normalize_server_config(raw: Any) -> dict[str, Any]:
-    """Validate one ``mcpServers`` entry and return it in canonical form."""
-    if not isinstance(raw, dict):
-        raise ValueError("Server config must be a JSON object.")
-    kind = str(raw.get("type") or raw.get("transport") or "").strip().lower()
-    if kind in ("streamable-http", "streamable_http", "streamablehttp", "https"):
-        kind = "http"
-    if not kind:
-        kind = "stdio" if raw.get("command") else "http" if raw.get("url") else ""
-    if kind not in TRANSPORTS:
-        raise ValueError("Set `command` for a local (stdio) server or `url` for a remote server.")
-
-    cfg: dict[str, Any] = {"type": kind}
-    if kind == "stdio":
-        command = str(raw.get("command") or "").strip()
-        if not command:
-            raise ValueError("A stdio server needs a `command`.")
-        args = raw.get("args") or []
-        if not isinstance(args, list):
-            raise ValueError("`args` must be a list of strings.")
-        cfg.update(command=command, args=[str(a) for a in args], env=_str_map(raw.get("env"), "env"))
-        cwd = str(raw.get("cwd") or "").strip()
-        if cwd:
-            cfg["cwd"] = cwd
-    else:
-        url = str(raw.get("url") or "").strip()
-        if not re.match(r"^https?://[^\s]+$", url, re.IGNORECASE):
-            raise ValueError("A remote server needs an http(s) `url`.")
-        cfg.update(url=url, headers=_str_map(raw.get("headers"), "headers"))
-
-    timeout = raw.get("timeout")
-    if timeout not in (None, ""):
-        try:
-            seconds = float(timeout)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("`timeout` must be a number of seconds.") from exc
-        cfg["timeout"] = max(1.0, min(seconds, MAX_CALL_TIMEOUT_S))
-    allow = raw.get("alwaysAllow") or []
-    if not isinstance(allow, list):
-        raise ValueError("`alwaysAllow` must be a list of tool names.")
-    cfg["alwaysAllow"] = sorted({str(name) for name in allow if str(name).strip()})
-    cfg["disabled"] = bool(raw.get("disabled", False))
-    description = str(raw.get("description") or "").strip()
-    if description:
-        cfg["description"] = description[:300]
-    return cfg
-
-
-def launch_fingerprint(cfg: dict[str, Any]) -> str:
-    """Hash everything that decides what runs or where requests go."""
-    launch = {key: cfg.get(key) for key in ("type", "command", "args", "cwd", "env", "url")}
-    return hashlib.sha256(json.dumps(launch, sort_keys=True).encode("utf-8")).hexdigest()
-
-
-def resolve_env_refs(values: dict[str, str], env_map: dict[str, str]) -> dict[str, str]:
-    missing: list[str] = []
-
-    def _sub(match: re.Match[str]) -> str:
-        name = match.group(1)
-        value = env_map.get(name) or os.environ.get(name)
-        if value is None or value == "":
-            missing.append(name)
-            return ""
-        return value
-
-    resolved = {key: ENV_REF_RE.sub(_sub, value) for key, value in values.items()}
-    if missing:
-        raise McpError(
-            "Missing secret(s) " + ", ".join(sorted(set(missing))) + ". Add them in the Key Vault (.env)."
-        )
-    return resolved
-
-
-def parse_import_payload(text: str) -> dict[str, Any]:
-    """Accept ``{"mcpServers": {...}}``, ``{"servers": {...}}`` or a bare name→config map."""
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"Invalid JSON: {exc}") from exc
-    if not isinstance(data, dict):
-        raise ValueError("Expected a JSON object.")
-    servers = data.get("mcpServers") or data.get("servers") or data
-    if not isinstance(servers, dict) or not servers:
-        raise ValueError("No servers found. Paste an `mcpServers` object.")
-    return servers
-
-
-class McpConfigStore:
-    """``mcp_servers.json`` (user-editable) plus trust fingerprints kept separately."""
-
-    def __init__(self, data_root: Path) -> None:
-        base = data_root / ".smartcore"
-        self.config_path = base / "mcp_servers.json"
-        self.state_path = base / "mcp_state.json"
-        self._lock = threading.RLock()
-
-    @staticmethod
-    def _read_json(path: Path) -> dict[str, Any]:
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return {}
-        return data if isinstance(data, dict) else {}
-
-    @staticmethod
-    def _write_json(path: Path, data: dict[str, Any]) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
-
-    def _raw_document(self) -> dict[str, Any]:
-        doc = self._read_json(self.config_path)
-        if not isinstance(doc.get("mcpServers"), dict):
-            doc["mcpServers"] = {}
-        return doc
-
-    def raw_servers(self) -> dict[str, Any]:
-        with self._lock:
-            return dict(self._raw_document()["mcpServers"])
-
-    def servers(self) -> dict[str, dict[str, Any]]:
-        """Normalized configs; invalid entries are reported via an ``error`` key."""
-        result: dict[str, dict[str, Any]] = {}
-        for name, raw in self.raw_servers().items():
-            try:
-                result[name] = normalize_server_config(raw)
-            except ValueError as exc:
-                result[name] = {"type": "invalid", "error": str(exc), "disabled": True, "alwaysAllow": []}
-        return result
-
-    def get(self, name: str) -> dict[str, Any]:
-        cfg = self.servers().get(name)
-        if cfg is None:
-            raise KeyError(name)
-        if cfg.get("type") == "invalid":
-            raise McpError(f"Server {name!r} has an invalid config: {cfg['error']}")
-        return cfg
-
-    def _trusted(self) -> dict[str, str]:
-        state = self._read_json(self.state_path)
-        trusted = state.get("trusted")
-        return {str(k): str(v) for k, v in trusted.items()} if isinstance(trusted, dict) else {}
-
-    def _set_trusted(self, name: str, fingerprint: str | None) -> None:
-        state = self._read_json(self.state_path)
-        trusted = self._trusted()
-        if fingerprint is None:
-            trusted.pop(name, None)
-        else:
-            trusted[name] = fingerprint
-        state["trusted"] = trusted
-        self._write_json(self.state_path, state)
-
-    def is_trusted(self, name: str, cfg: dict[str, Any]) -> bool:
-        return self._trusted().get(name) == launch_fingerprint(cfg)
-
-    def save(self, name: str, raw: dict[str, Any], *, trust: bool, previous_name: str | None = None) -> dict[str, Any]:
-        if not SERVER_NAME_RE.match(name):
-            raise ValueError("Server name must be 1-48 letters, digits, '-' or '_'.")
-        cfg = normalize_server_config(raw)
-        stored = {k: v for k, v in cfg.items() if k != "type" and v not in ({}, [], None, False, "")}
-        if cfg["type"] == "stdio":
-            stored["args"] = cfg["args"]
-        else:
-            stored["type"] = cfg["type"]
-        with self._lock:
-            doc = self._raw_document()
-            if previous_name and previous_name != name:
-                if name in doc["mcpServers"]:
-                    raise ValueError(f"A server named {name!r} already exists.")
-                doc["mcpServers"].pop(previous_name, None)
-                self._set_trusted(previous_name, None)
-            doc["mcpServers"][name] = stored
-            self._write_json(self.config_path, doc)
-            if trust:
-                self._set_trusted(name, launch_fingerprint(cfg))
-        return cfg
-
-    def delete(self, name: str) -> None:
-        with self._lock:
-            doc = self._raw_document()
-            if name not in doc["mcpServers"]:
-                raise KeyError(name)
-            doc["mcpServers"].pop(name)
-            self._write_json(self.config_path, doc)
-            self._set_trusted(name, None)
-
-    def update_fields(self, name: str, **fields: Any) -> dict[str, Any]:
-        """Change non-launch fields (disabled/alwaysAllow) without touching trust."""
-        with self._lock:
-            doc = self._raw_document()
-            raw = doc["mcpServers"].get(name)
-            if not isinstance(raw, dict):
-                raise KeyError(name)
-            for key, value in fields.items():
-                if value in (None, False, []):
-                    raw.pop(key, None)
-                else:
-                    raw[key] = value
-            self._write_json(self.config_path, doc)
-        return self.get(name)
-
-    def trust(self, name: str) -> None:
-        with self._lock:
-            self._set_trusted(name, launch_fingerprint(self.get(name)))
-
-
-# -- tools & results ---------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class McpTool:
-    server: str
-    name: str
-    description: str
-    input_schema: dict[str, Any]
-    read_only: bool
-    destructive: bool
-    title: str = ""
-
-    def as_dict(self, *, always_allow: bool = False) -> dict[str, Any]:
-        return {
-            "name": self.name,
-            "title": self.title,
-            "description": self.description,
-            "input_schema": self.input_schema,
-            "read_only": self.read_only,
-            "destructive": self.destructive,
-            "always_allow": always_allow,
-        }
-
-
-def tool_from_listing(server: str, data: dict[str, Any]) -> McpTool:
-    annotations = data.get("annotations") or {}
-    return McpTool(
-        server=server,
-        name=str(data.get("name") or ""),
-        title=str(data.get("title") or annotations.get("title") or ""),
-        description=str(data.get("description") or "").strip(),
-        input_schema=data.get("inputSchema") if isinstance(data.get("inputSchema"), dict) else {},
-        read_only=annotations.get("readOnlyHint") is True,
-        destructive=annotations.get("destructiveHint") is not False and annotations.get("readOnlyHint") is not True,
-    )
-
-
-def _clip(text: str, limit: int = MAX_RESULT_CHARS) -> str:
-    if len(text) <= limit:
-        return text
-    head = int(limit * 0.7)
-    return f"{text[:head]}\n... [{len(text) - limit} characters truncated] ...\n{text[-(limit - head):]}"
-
-
-def format_call_result(data: dict[str, Any]) -> tuple[str, bool]:
-    """Turn a CallToolResult dump into plain text for models and the UI."""
-    parts: list[str] = []
-    for item in data.get("content") or []:
-        kind = item.get("type")
-        if kind == "text":
-            parts.append(str(item.get("text") or ""))
-        elif kind == "image":
-            parts.append(f"[image {item.get('mimeType', '')}, {len(str(item.get('data') or '')) * 3 // 4} bytes]")
-        elif kind == "audio":
-            parts.append(f"[audio {item.get('mimeType', '')}]")
-        elif kind == "resource":
-            res = item.get("resource") or {}
-            parts.append(str(res.get("text")) if res.get("text") else f"[resource {res.get('uri', '')}]")
-        elif kind == "resource_link":
-            parts.append(f"[resource link {item.get('name', '')}: {item.get('uri', '')}]")
-    text = "\n".join(p for p in parts if p).strip()
-    structured = data.get("structuredContent")
-    if not text and structured is not None:
-        text = json.dumps(structured, ensure_ascii=False, indent=2)
-    return _clip(text or "(empty result)"), bool(data.get("isError"))
-
-
-# -- connections -------------------------------------------------------------------
-
-
-class _Connection:
-    """One live MCP session, owned by a dedicated task so the SDK's anyio
-    contexts are entered and exited in the same task."""
-
-    def __init__(self, name: str, cfg: dict[str, Any], env_map: dict[str, str], log_path: Path) -> None:
-        self.name = name
-        self.cfg = cfg
-        self.fingerprint = launch_fingerprint(cfg)
-        self.status = "connecting"
-        self.error = ""
-        self.failed_at = 0.0
-        self.tools: list[McpTool] = []
-        self.server_info: dict[str, Any] = {}
-        self.session: Any = None
-        self.loop = asyncio.get_running_loop()
-        self._env_map = env_map
-        self._log_path = log_path
-        self._ready = asyncio.Event()
-        self._stop = asyncio.Event()
-        self._task = asyncio.create_task(self._run(), name=f"mcp:{name}")
-
-    async def _open_transport(self, stack: AsyncExitStack) -> tuple[Any, Any]:
-        kind = self.cfg["type"]
-        if kind == "stdio":
-            from mcp.client.stdio import StdioServerParameters, stdio_client
-
-            env = resolve_env_refs(self.cfg.get("env") or {}, self._env_map)
-            self._log_path.parent.mkdir(parents=True, exist_ok=True)
-            errlog = stack.enter_context(open(self._log_path, "a", encoding="utf-8", errors="replace"))
-            errlog.write(f"\n--- {_now()} starting {self.cfg['command']} ---\n")
-            errlog.flush()
-            params = StdioServerParameters(
-                command=self.cfg["command"],
-                args=list(self.cfg.get("args") or []),
-                env=env or None,
-                cwd=self.cfg.get("cwd") or None,
-            )
-            return await stack.enter_async_context(stdio_client(params, errlog=errlog))
-
-        headers = resolve_env_refs(self.cfg.get("headers") or {}, self._env_map)
-        if kind == "sse":
-            from mcp.client.sse import sse_client
-
-            return await stack.enter_async_context(sse_client(self.cfg["url"], headers=headers or None, timeout=30.0))
-
-        import httpx2
-        from mcp.client.streamable_http import streamable_http_client
-        from mcp.shared._httpx_utils import create_mcp_http_client
-
-        http_client = create_mcp_http_client(headers=headers or None, timeout=httpx2.Timeout(30.0, read=300.0))
-        await stack.enter_async_context(http_client)
-        return await stack.enter_async_context(streamable_http_client(self.cfg["url"], http_client=http_client))
-
-    async def _run(self) -> None:
-        from mcp.client.session import ClientSession
-        from mcp.types import Implementation
-
-        try:
-            async with AsyncExitStack() as stack:
-                read, write = await self._open_transport(stack)
-                session = await stack.enter_async_context(
-                    ClientSession(read, write, client_info=Implementation(name=CLIENT_NAME, version="2.0.0"))
-                )
-                init = await session.initialize()
-                info = init.model_dump(by_alias=True, exclude_none=True)
-                self.server_info = {
-                    "name": (info.get("serverInfo") or {}).get("name", ""),
-                    "version": (info.get("serverInfo") or {}).get("version", ""),
-                    "protocol_version": info.get("protocolVersion", ""),
-                    "instructions": str(info.get("instructions") or "")[:1000],
-                }
-                self.tools = await self._list_all_tools(session)
-                self.session = session
-                self.status = "connected"
-                self._ready.set()
-                await self._stop.wait()
-        except asyncio.CancelledError:
-            if not self._ready.is_set() and self.status != "error":
-                self._fail("Connection cancelled.")
-        except BaseException as exc:  # noqa: BLE001 - surfaced to the UI, never raised
-            self._fail(str(exc) if isinstance(exc, McpError) else describe_exception(exc))
-        finally:
-            self.session = None
-            if self.status == "connected":
-                self.status = "disconnected"
-            self._ready.set()
-
-    def _fail(self, message: str) -> None:
-        tail = self.stderr_tail()
-        self.status = "error"
-        self.error = message + (f"\n{tail}" if tail else "")
-        self.failed_at = time.monotonic()
-
-    async def _list_all_tools(self, session: Any) -> list[McpTool]:
-        tools: list[McpTool] = []
-        cursor: str | None = None
-        for _ in range(20):  # pagination guard
-            if cursor:
-                from mcp.types import PaginatedRequestParams
-
-                listed = await session.list_tools(params=PaginatedRequestParams(cursor=cursor))
-            else:
-                listed = await session.list_tools()
-            data = listed.model_dump(by_alias=True, exclude_none=True)
-            tools.extend(tool_from_listing(self.name, item) for item in data.get("tools") or [])
-            cursor = data.get("nextCursor")
-            if not cursor:
-                break
-        return [tool for tool in tools if tool.name]
-
-    def stderr_tail(self, lines: int = 8) -> str:
-        if self.cfg.get("type") != "stdio":
-            return ""
-        try:
-            text = self._log_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            return ""
-        tail = text.rsplit("--- ", 1)[-1].splitlines()[1:]
-        return "\n".join(tail[-lines:]).strip()
-
-    async def wait_ready(self, timeout_s: float) -> None:
-        try:
-            await asyncio.wait_for(self._ready.wait(), timeout_s)
-        except asyncio.TimeoutError:
-            self._fail(f"Timed out after {int(timeout_s)}s while starting the server.")
-            await self.close()
-
-    def mark_broken(self, message: str) -> None:
-        self._fail(message)
-        self._stop.set()
-
-    async def close(self) -> None:
-        self._stop.set()
-        if self._task.done():
-            return
-        try:
-            await asyncio.wait_for(asyncio.shield(self._task), 5.0)
-        except (asyncio.TimeoutError, Exception):
-            self._task.cancel()
-            try:
-                await self._task
-            except BaseException:  # noqa: BLE001
-                pass
 
 
 class McpManager:
@@ -509,12 +52,12 @@ class McpManager:
         self.store = McpConfigStore(data_root)
         self.log_dir = data_root / ".smartcore" / "logs"
         self.env_provider = env_provider or (lambda: dict(os.environ))
-        self._conns: dict[str, _Connection] = {}
+        self._conns: dict[str, McpConnection] = {}
         self._actions: dict[str, dict[str, Any]] = {}
         self._action_tasks: dict[str, asyncio.Task[Any]] = {}
 
     # -- connections -----------------------------------------------------------
-    def _current(self, name: str) -> _Connection | None:
+    def _current(self, name: str) -> McpConnection | None:
         conn = self._conns.get(name)
         if conn is None:
             return None
@@ -528,7 +71,7 @@ class McpManager:
             return None
         return conn
 
-    async def connect(self, name: str, *, force: bool = False) -> _Connection:
+    async def connect(self, name: str, *, force: bool = False) -> McpConnection:
         if not mcp_available():
             raise McpError("The `mcp` Python package is not installed (pip install -r requirements.txt).")
         try:
@@ -550,7 +93,7 @@ class McpManager:
                 await conn.close()
                 conn = None
         if conn is None:
-            conn = _Connection(name, cfg, self.env_provider(), self.log_dir / f"mcp-{name}.log")
+            conn = McpConnection(name, cfg, self.env_provider(), self.log_dir / f"mcp-{name}.log")
             self._conns[name] = conn
         conn.cfg = cfg  # pick up timeout / alwaysAllow edits without reconnecting
         await conn.wait_ready(CONNECT_TIMEOUT_S)

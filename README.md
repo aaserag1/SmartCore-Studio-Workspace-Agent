@@ -89,6 +89,20 @@ flowchart TD
 
 Everything binds to loopback (`127.0.0.1`) by default. SmartCore improves resilience, but it cannot guarantee uptime: availability still depends on your network, provider accounts, quotas, and the models you configure.
 
+## SmartCore Free
+
+Choose **Local in Studio · Qwen3 1.7B** for local inference. Use the model panel to import a verified copy already on your device or download the model. Windows x64 builds with the bundled runtime load the model on demand and can use it as a SmartCore Free fallback.
+
+For a Windows build, run `scripts/package-local-inference.ps1` and package the resulting runtime directory as `local-inference` next to `smartcore-backend.exe`. The model weights are managed separately under the Studio profile.
+
+Choose **SmartCore Free** in Chat. Add an OpenRouter key in Key Vault or start Ollama with an installed local chat model at `127.0.0.1:11434`. Chat also works with the gateway stopped. The same model ID, `smartcore-free`, is available through Studio and the built-in desktop gateway at `/v1/chat/completions` with the local master key. This alias is independent of standalone LiteLLM configurations.
+
+- The engine ranks free routes by task, supported features, recent speed, response success and your local ratings. Vision needs image support. Ratings guide future choices for similar tasks and can be changed or removed.
+- With an OpenRouter key, chat history may go to free OpenRouter models first. The engine uses the primary key, checks the [free catalog](https://openrouter.ai/docs/guides/routing/routers/free-router) every five minutes while active, and caps prompt, completion and request prices at zero. The panel shows the [daily quota](https://openrouter.ai/docs/api/reference/limits) when available. Availability reflects discovery and cooldowns, not a live inference test.
+- Before any output, regular chat can try up to three remote and two local routes. Account throttling pauses remote attempts. Partial replies are never replayed. The engine never downloads weights, switches to paid models or generates images. External tools may have their own costs.
+- **AI Council** requires explicit consent for each plain chat turn. It shares history and draft responses across at least three available models for four calls covering analysis, drafting, review and synthesis. It stops on failure and cannot execute tools.
+- In a plain SmartCore Free chat, expand **Free models only** to allow Kilo or AI Horde for one turn. These public routes use no account credentials and are attempted after OpenRouter and before local models. Selected providers may receive the conversation text. AI Horde uses shared volunteer hardware and can take longer.
+
 ## Quick start
 
 ### 1. Clone and install
@@ -254,18 +268,39 @@ Local runtime state (settings, conversations, metrics, media metadata, bridge/wo
 ├── app/                  # Studio web UI (React + TypeScript + Vite, Arabic RTL / English LTR)
 │   └── src/
 │       ├── components/   # Dashboard, Chat, Key Vault, Browser, Computer Use, Media, …
+│       │   ├── chat/     # Messages, history, approvals, model routing and commands
+│       │   └── mcp/      # Server editor, launch preview and tool controls
 │       ├── api.ts        # HTTP API client for the Studio backend
 │       └── i18n.ts       # Arabic/English strings
 ├── desktop/              # Electron shell (tray, Windows packaging via build-win.ps1)
 ├── extension/            # Chrome/Edge MV3 side-panel companion + Web Chat Bridge
+│   ├── bridge_content.js # Prompt submission and response streaming
+│   └── page_companion.js # Page context and floating assistant
 ├── scripts/              # Python backend and tooling
 │   ├── start_proxy.py    # Gateway launcher (--init / --doctor / --stats / --preset)
 │   ├── studio_api.py     # Studio backend (FastAPI app composition)
 │   ├── studio_*_routes.py# Focused route modules (chat, workspace, browser, media, …)
-│   ├── workspace_agent.py# Sandboxed workspace explorer + approval queue
-│   ├── browser_agent.py  # Playwright browser agent
-│   ├── computer_agent.py # Computer-use agent
-│   ├── web_bridge.py     # Extension bridge manager
+│   ├── workspace_agent.py    # Workspace chat loop
+│   ├── workspace_files.py    # Path checks, tree, search, reads and diff previews
+│   ├── workspace_actions.py  # Folder history and approval queue for edits and commands
+│   ├── browser_agent.py      # AI browser task loop
+│   ├── browser_session.py    # Playwright sessions and page operations
+│   ├── browser_chat.py       # Persistent chat prompts, attachments and replies
+│   ├── browser_paths.py      # Profile paths and URL validation
+│   ├── mcp_client.py         # MCP server management and tool approvals
+│   ├── mcp_config.py         # Configuration and trusted launch definitions
+│   ├── mcp_connection.py     # Local and remote MCP sessions
+│   ├── mcp_tools.py          # Tool schemas and output formatting
+│   ├── computer_agent.py     # Computer chat loop
+│   ├── computer_actions.py   # Approval, persistence and cancellation
+│   ├── computer_commands.py  # Terminal and application launcher
+│   ├── computer_desktop.py   # Screenshots, mouse and keyboard
+│   ├── computer_paths.py     # OS path checks
+│   ├── computer_system.py    # System info, processes and directory listings
+│   ├── web_bridge.py         # Extension and Playwright chat sessions
+│   ├── bridge_adapters.py    # Website selectors and sign-in detection
+│   ├── bridge_config.py      # Pairing and bridge settings
+│   ├── bridge_prompt.py      # Conversation context and screenshots
 │   ├── media_studio.py   # Image/Video Studio (BYOK)
 │   ├── presets.py        # Routing presets (default / free-tier / coding)
 │   ├── check_config.py   # Config validation

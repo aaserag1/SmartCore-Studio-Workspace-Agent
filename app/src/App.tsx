@@ -56,6 +56,7 @@ export function App() {
     conversationId?: string | null;
     workspacePickerRequest: number;
     prefill?: string;
+    model?: string;
   }>();
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [stats, setStats] = useState<StatsResponse | null>(null);
@@ -483,6 +484,7 @@ export function App() {
               initialConversationId={chatEntry?.conversationId}
               workspacePickerRequest={chatEntry?.workspacePickerRequest}
               initialInput={chatEntry?.prefill}
+              initialModel={chatEntry?.model}
               models={health?.models ?? []}
               keyInventory={keys}
               activeWorkspace={activeWorkspace}
@@ -525,6 +527,11 @@ export function App() {
               presets={presets}
               activePreset={health?.active_preset ?? "default"}
               onRefresh={() => void refreshAll()}
+              onInventoryChange={setKeys}
+              onTryModel={(model) => {
+                setChatEntry({ conversationId: null, workspacePickerRequest: 0, model });
+                setTab("chat");
+              }}
             />
           )}
 
