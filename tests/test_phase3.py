@@ -220,6 +220,15 @@ class WebBridgeUnitTests(unittest.TestCase):
             self.assertIn("local_chat", adapters)
             self.assertEqual(adapters["local_chat"]["input_selectors"], ["#prompt"])
 
+            stored_defaults = store.save_adapter("custom", {
+                "response_selectors": [
+                    "[data-message-author-role='assistant']", "[data-role='assistant']", ".assistant-message", ".markdown-body", "article",
+                ],
+            })
+            self.assertIn("[data-message-role='assistant']", stored_defaults["custom"]["response_selectors"])
+            custom = store.save_adapter("custom", {"response_selectors": [".my-reply"]})
+            self.assertEqual(custom["custom"]["response_selectors"], [".my-reply"])
+
     def test_register_tabs_auto_corrects_stale_adapter_unless_manual(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -247,6 +256,7 @@ class WebBridgeUnitTests(unittest.TestCase):
                             "url": "https://gemini.google.com/app",
                             "adapter_id": "custom",
                             "manual_adapter": True,
+                            "active": True,
                             "enabled": True,
                         },
                     ],
@@ -255,9 +265,74 @@ class WebBridgeUnitTests(unittest.TestCase):
             targets = {t["id"]: t for t in mgr.list_targets()}
             self.assertEqual(targets["ext:10"]["adapter_id"], "gemini")
             self.assertEqual(targets["ext:11"]["adapter_id"], "custom")
+            self.assertEqual(mgr._resolve_target("bridge/auto")["id"], "ext:11")
 
 
 class PlaywrightPersistentWebChatTests(unittest.TestCase):
+    def test_chatgpt_virtualized_turn_repeats_file_request_after_delayed_code(self) -> None:
+        if importlib.util.find_spec("playwright") is None:
+            self.skipTest("Playwright is not installed")
+
+        async def exercise(root: Path) -> None:
+            browser = BrowserSessionManager(media_dir=root, profile_dir=root / "profile")
+            try:
+                page = await browser._ensure_page(headless=True)
+                await page.set_content("""
+                    <main></main>
+                    <form><textarea id="prompt-textarea"></textarea>
+                    <button data-testid="send-button" type="submit">Send</button></form>
+                """)
+                request = '{"tool":"read_file","path":"public/domain.js","start_line":1,"end_line":240}'
+                await page.evaluate("""request => {
+                    window.events = [];
+                    window.chrome = {runtime: {
+                        onMessage: {addListener(fn) {window.receive = fn;}},
+                        sendMessage(msg) {events.push(msg); return Promise.resolve();}
+                    }};
+                    const main = document.querySelector("main");
+                    function turn(id, prompt, reply) {
+                        const row = document.createElement("div");
+                        row.setAttribute("data-talvt-turn-state", "complete");
+                        row.innerHTML = '<div data-content-search-unit-key="' + id + ':0:user"></div>' +
+                            '<div data-chatgpt-assistant-response><div data-response-body>' +
+                            '<div data-markdown-text-style="assistant-message"></div></div></div>';
+                        row.firstChild.textContent = prompt;
+                        main.append(row);
+                        const body = row.querySelector("[data-markdown-text-style]");
+                        body.textContent = reply;
+                        return body;
+                    }
+                    turn("a", "old prompt", request);
+                    turn("b", "previous prompt", "previous answer");
+                    document.querySelector("form").onsubmit = event => {
+                        event.preventDefault();
+                        const box = document.querySelector("textarea");
+                        const prompt = box.value;
+                        box.value = "";
+                        main.firstChild.remove();
+                        const body = turn("c", prompt, "JSON");
+                        setTimeout(() => {
+                            body.innerHTML = 'JSON<pre><code></code></pre>';
+                            body.querySelector("code").textContent = request;
+                        }, 3900);
+                    };
+                }""", request)
+                await page.add_script_tag(path=ROOT / "extension" / "bridge_content.js")
+                await page.evaluate("""adapter => receive({
+                    type: "bridge_run_prompt", request_id: "repeat", adapter,
+                    prompt: "[System Instructions] ALWAYS reply with exactly ONE valid JSON object",
+                    timeout_ms: 12000,
+                }, {}, () => {})""", DEFAULT_WEB_ADAPTERS["chatgpt"])
+                await page.wait_for_function("() => events.some(e => e.type === 'prompt_done')", timeout=14000)
+                events = await page.evaluate("events")
+                self.assertEqual(events[-1]["content"], request)
+                self.assertEqual([e["content"] for e in events if e["type"] == "prompt_delta"], [request])
+            finally:
+                await browser.close(include_persistent=True)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(exercise(Path(tmp)))
+
     def test_extension_uses_image_file_and_submits_a_turn_only_once(self) -> None:
         if importlib.util.find_spec("playwright") is None:
             self.skipTest("Playwright is not installed in the validation-only environment")
@@ -331,6 +406,67 @@ class PlaywrightPersistentWebChatTests(unittest.TestCase):
                 }""")
                 await page.wait_for_function("() => document.querySelector('#prompt').value === ''", timeout=2500)
                 self.assertEqual(len(await page.evaluate("submissions")), 1)
+            finally:
+                await browser.close(include_persistent=True)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(exercise(Path(tmp)))
+
+    def test_extension_collects_virtualized_replies_and_reports_site_errors(self) -> None:
+        if importlib.util.find_spec("playwright") is None:
+            self.skipTest("Playwright is not installed")
+
+        async def exercise(root: Path) -> None:
+            browser = BrowserSessionManager(media_dir=root, profile_dir=root / "profile")
+            try:
+                page = await browser._ensure_page(headless=True)
+                for name, markup, input_id, result_type in (
+                    ("deepseek", '<textarea id="chat-input"></textarea><p class="ds-markdown">old</p>', "chat-input", "prompt_done"),
+                    ("chatgpt", '<button type="button" aria-label="إيقاف الدردشة المؤقتة"></button>'
+                     '<div id="prompt-textarea" contenteditable="true"> </div><div data-turn="assistant">old</div>',
+                     "prompt-textarea", "prompt_done"),
+                    ("chatgpt", '<div id="prompt-textarea" contenteditable="true"> </div>'
+                     '<div data-chatgpt-assistant-response><div data-response-body>'
+                     '<div data-markdown-text-style="assistant-message"><p>old</p></div></div></div>',
+                     "prompt-textarea", "prompt_done"),
+                    ("custom", '<textarea id="generic"></textarea><div data-message-role="assistant">old</div>', "generic", "prompt_done"),
+                    ("chatgpt", '<div id="prompt-textarea" contenteditable="true"> </div>', "prompt-textarea", "prompt_error"),
+                ):
+                    await page.goto("about:blank")
+                    await page.set_content('<main><input type="password" hidden><form>' + markup
+                                           + '<button type="submit" data-testid="send-button">Send</button></form></main>')
+                    await page.evaluate("""({ id, fail }) => {
+                        const box = document.getElementById(id);
+                        window.events = [];
+                        window.chrome = {runtime: {
+                          onMessage: {addListener(fn) {window.receive = fn;}},
+                          sendMessage(message) {events.push(message); return Promise.resolve();}
+                        }};
+                        document.querySelector("form").onsubmit = (event) => {
+                          event.preventDefault();
+                          if (box.isContentEditable) box.textContent = ""; else box.value = "";
+                          if (fail) {
+                            const error = document.createElement("p");
+                            error.setAttribute("role", "alert");
+                            error.textContent = "Something went wrong";
+                            document.querySelector("main").append(error);
+                          } else {
+                            document.querySelector("p, [data-turn], [data-message-role]").textContent = "new reply";
+                          }
+                        };
+                    }""", {"id": input_id, "fail": result_type == "prompt_error"})
+                    await page.add_script_tag(path=ROOT / "extension" / "bridge_content.js")
+                    await page.evaluate("""adapter => receive({
+                        type: "bridge_run_prompt", request_id: "fixture", adapter,
+                        prompt: "Send an example", timeout_ms: 5500,
+                    }, {}, () => {})""", DEFAULT_WEB_ADAPTERS[name])
+                    await page.wait_for_function("type => events.some(event => event.type === type)",
+                                                 arg=result_type, timeout=7000)
+                    final = (await page.evaluate("events")).pop()
+                    if result_type == "prompt_done":
+                        self.assertEqual(final["content"], "new reply")
+                    else:
+                        self.assertIn("website showed an error", final["message"])
             finally:
                 await browser.close(include_persistent=True)
 

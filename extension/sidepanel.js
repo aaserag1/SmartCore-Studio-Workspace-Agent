@@ -1,3 +1,5 @@
+import { detectSiteId } from "./site_detection.js";
+
 const STRINGS = {
   ar: {
     connected: "متصل بـ SmartCore",
@@ -23,6 +25,10 @@ const STRINGS = {
     copiedBtn: "تم ✓",
     currentTabTitle: "التبويب الحالي",
     attachBtn: "ربط التبويب بالجسر",
+    autoAdapter: "تلقائي",
+    genericAdapter: "عام",
+    attachFailed: "تعذّر الربط. افتح صفحة شات في تبويب عادي وتأكد من اتصال Studio.",
+    attachPending: "تم حفظ الربط، وسيظهر التبويب عند اتصال الإضافة بـ Studio.",
     detachBtn: "فصل",
     attachedListTitle: "التبويبات المربوطة",
     bridgeSafetyNote:
@@ -56,6 +62,10 @@ const STRINGS = {
     copiedBtn: "Copied ✓",
     currentTabTitle: "Current Tab",
     attachBtn: "Attach Tab to Bridge",
+    autoAdapter: "Auto",
+    genericAdapter: "Generic",
+    attachFailed: "Could not attach the tab. Open a normal chat page and check the Studio connection.",
+    attachPending: "Attachment saved. The tab will appear when the extension connects to Studio.",
     detachBtn: "Detach",
     attachedListTitle: "Attached Bridge Tabs",
     bridgeSafetyNote:
@@ -79,17 +89,6 @@ let activeConversationId = null;
 let currentPageContext = { title: "", url: "", selection: "", page_text: "" };
 let isSending = false;
 let userPickedAdapter = false;
-
-function guessAdapterFromUrl(url) {
-  const lower = (url || "").toLowerCase();
-  if (lower.includes("chat.deepseek.com")) return "deepseek";
-  if (lower.includes("gemini.google.com")) return "gemini";
-  if (lower.includes("chatgpt.com") || lower.includes("chat.openai.com")) return "chatgpt";
-  if (lower.includes("claude.ai")) return "claude";
-  if (lower.includes("chat.qwen.ai")) return "qwen";
-  if (lower.includes("huggingface.co/chat")) return "huggingchat";
-  return "";
-}
 
 const el = (id) => document.getElementById(id);
 
@@ -161,10 +160,11 @@ async function readActiveTabContext() {
   if (!tab?.id) return;
   el("pageTitleText").textContent = tab.title || "Active Tab";
   el("pageUrlText").textContent = tab.url || "";
-  const detected = guessAdapterFromUrl(tab.url || "");
-  el("bridgeCurrentTitle").textContent = `${tab.title || "Tab"} — ${tab.url || ""}`;
+  const detected = detectSiteId(tab.url || "");
+  const adapterName = detected === "custom" ? STRINGS[currentLang].genericAdapter : detected;
+  el("bridgeCurrentTitle").textContent = `${tab.title || "Tab"} — ${adapterName}`;
   if (!userPickedAdapter) {
-    el("adapterSelect").value = detected;
+    el("adapterSelect").value = "";
   }
 
   if (tab.url && tab.url.startsWith("http")) {
@@ -230,11 +230,11 @@ function renderAttachedTabs(attachedTabs) {
     const sitePick = document.createElement("select");
     sitePick.style.padding = "3px 5px";
     sitePick.style.fontSize = "11px";
-    for (const id of ["gemini", "deepseek", "chatgpt", "claude", "qwen", "huggingchat", "custom"]) {
+    for (const id of ["", "gemini", "deepseek", "chatgpt", "claude", "qwen", "huggingchat", "custom"]) {
       const opt = document.createElement("option");
       opt.value = id;
-      opt.textContent = id;
-      if (t.adapter_id === id) opt.selected = true;
+      opt.textContent = id || dict.autoAdapter;
+      if ((t.manual_adapter ? t.adapter_id : "") === id) opt.selected = true;
       sitePick.appendChild(opt);
     }
     sitePick.onchange = async () => {
@@ -244,7 +244,7 @@ function renderAttachedTabs(attachedTabs) {
         attached: true,
         enabled: t.enabled,
         adapterId: sitePick.value,
-        manualAdapter: true,
+        manualAdapter: Boolean(sitePick.value),
       });
       await refreshBridgeState();
     };
@@ -544,19 +544,22 @@ async function init() {
 
   el("attachCurrentBtn").onclick = async () => {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (!tab?.id || !tab.url?.startsWith("http")) return;
+    const attachStatus = el("attachResult");
+    if (!tab?.id || !/^https?:\/\//.test(tab.url || "")) {
+      attachStatus.textContent = STRINGS[currentLang].attachFailed;
+      return;
+    }
     const picked = el("adapterSelect").value;
-    const detected = guessAdapterFromUrl(tab.url);
-    const chosenAdapter = picked || detected || undefined;
-    const manualAdapter = Boolean(picked && detected && picked !== detected);
-    await chrome.runtime.sendMessage({
+    const result = await chrome.runtime.sendMessage({
       type: "set_tab_attached",
       tabId: tab.id,
       attached: true,
       enabled: true,
-      adapterId: chosenAdapter,
-      manualAdapter,
-    });
+      adapterId: picked || undefined,
+      manualAdapter: Boolean(picked),
+    }).catch(() => null);
+    attachStatus.textContent = !result?.ok ? STRINGS[currentLang].attachFailed
+      : result.connected ? "" : STRINGS[currentLang].attachPending;
     userPickedAdapter = false;
     await refreshBridgeState();
   };

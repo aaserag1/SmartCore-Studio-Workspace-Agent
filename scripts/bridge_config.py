@@ -17,6 +17,14 @@ from browser_paths import validate_browser_url
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
+_LEGACY_GENERIC_RESPONSES = [
+    "[data-message-author-role='assistant']",
+    "[data-role='assistant']",
+    ".assistant-message",
+    ".markdown-body",
+    "article",
+]
+
 
 def get_bridge_config_path(project_root: Path | None = None) -> Path:
     data_dir = os.environ.get("SMARTCORE_DATA_DIR", "").strip()
@@ -151,6 +159,11 @@ class BridgeConfigStore:
                 continue
             base = dict(merged.get(clean_id, DEFAULT_WEB_ADAPTERS["custom"]))
             base.update(custom_spec)
+            # Older Studio builds persisted the whole Generic adapter when it
+            # was saved, including the default selectors. Upgrade that exact
+            # defaults list while preserving lists configured by the user.
+            if clean_id == "custom" and base.get("response_selectors") == _LEGACY_GENERIC_RESPONSES:
+                base["response_selectors"] = DEFAULT_WEB_ADAPTERS["custom"]["response_selectors"]
             base["id"] = clean_id
             base["builtin"] = clean_id in DEFAULT_WEB_ADAPTERS
             merged[clean_id] = base

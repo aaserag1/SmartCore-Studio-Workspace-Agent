@@ -198,7 +198,7 @@ async def stream_page_chat(
         latest = ""
         if len(responses) > baseline_count:
             latest = responses[-1]
-        elif adapter.get("single_container") and responses and responses[-1] != baseline_last:
+        elif responses and responses[-1] != baseline_last and responses[-1] not in baseline_responses:
             latest = responses[-1]
             if baseline_last and latest.startswith(baseline_last + "\n"):
                 latest = latest[len(baseline_last):].strip()

@@ -360,7 +360,7 @@ export function App() {
             </span>
           </button>
           <div className="mt-1 flex items-center justify-between text-[11px] text-fg-subtle">
-            <span>v{health?.version ?? "2.0.0"}</span>
+            <span>v{health?.version ?? "2.0.1"}</span>
             <span className="max-w-28 truncate">{health?.active_preset ?? "default"}</span>
           </div>
         </div>

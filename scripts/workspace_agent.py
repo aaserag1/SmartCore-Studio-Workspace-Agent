@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 import re
 import sys
+import time
 from typing import Any, AsyncIterator, Callable
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -43,16 +45,24 @@ def _parse_workspace_tool_json(raw_text: str) -> dict[str, Any]:
     )
 
 
-def _extract_mentioned_files(root: Path, prompt_text: str) -> list[dict[str, Any]]:
-    mentions = re.findall(r"@([A-Za-z0-9_.\-/\\]+)", prompt_text)
+def _extract_mentioned_files(root: Path, prompt_text: str, *, compact: bool = False) -> list[dict[str, Any]]:
+    mentions = re.findall(r'(?<![\w@])@("(?:[^"\\\r\n]|\\.)+"|[\w./\\-]+)', prompt_text)
     loaded: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for rel in mentions[:4]:
+    for mention in mentions[:2 if compact else 4]:
+        try:
+            rel = json.loads(mention) if mention.startswith('"') else mention
+        except json.JSONDecodeError:
+            continue
         if rel in seen:
             continue
         seen.add(rel)
         try:
-            loaded.append(read_workspace_file(root, rel, start_line=1, end_line=160, max_chars=5000))
+            excerpt = read_workspace_file(
+                root, rel, start_line=1, end_line=160,
+                max_chars=800 if compact else 5000, max_scan_bytes=1024 * 1024,
+            )
+            loaded.append({key: excerpt[key] for key in ("path", "content", "truncated")} if compact else excerpt)
         except Exception:
             continue
     return loaded
@@ -69,11 +79,17 @@ async def run_workspace_chat_turn(
     max_steps: int = 12,
     skill_registry: SkillRegistry | None = None,
     mcp: McpTurnContext | None = None,
+    compact: bool = False,
 ) -> AsyncIterator[dict[str, Any]]:
     """Run a bounded read/search workspace tool loop, pausing for approval on edits/commands."""
-    tree_snapshot = list_workspace_tree(workspace_root, max_entries=120, max_depth=3)
+    started = time.perf_counter()
+    yield {"type": "workspace_status", "phase": "scan", "step": 0}
     user_latest = history[-1]["content"] if history else ""
-    mentioned = _extract_mentioned_files(workspace_root, user_latest)
+    mentioned = await asyncio.to_thread(_extract_mentioned_files, workspace_root, user_latest, compact=compact)
+    tree_snapshot = await asyncio.to_thread(
+        list_workspace_tree, workspace_root,
+        max_entries=(16 if mentioned else 32) if compact else 120, max_depth=1 if compact else 3,
+    )
 
     skill_catalog = skill_registry.catalog(workspace_root) if skill_registry else []
     tools_desc = "Available read tools:\n" + describe_tools(
@@ -88,7 +104,10 @@ async def run_workspace_chat_turn(
     system_prompt = (
         "You are SmartCore Local Workspace Agent attached strictly to a user-selected folder.\n"
         f"To call a tool or give the final answer, {TOOL_JSON_FORMAT_RULE}\n"
-        "Never invent file contents or command output — read files first with `read_file` or `search_text`. "
+        "Use the supplied file excerpts or read files with `read_file` or `search_text`. Never invent file contents or command output. "
+        "Answer directly when the supplied excerpts contain the answer. The initial listing is a sample. "
+        "Try `read_file` with a known path even if it is absent from the listing. "
+        "Answer in the user's language. Ask a short clarifying question if the user has not specified what to inspect. "
         "Once you have enough context or after proposing a mutating action, return `done` or the mutating tool JSON.\n\n"
         + tools_desc
         + skills_catalog_prompt(skill_catalog)
@@ -96,23 +115,31 @@ async def run_workspace_chat_turn(
     )
 
     mentioned_block = (
-        "\n\nExplicitly @mentioned file excerpts:\n"
+        "\n\nLoaded file excerpts for this request:\n"
         + json.dumps(mentioned, ensure_ascii=False)
         if mentioned
         else ""
     )
 
+    tree = tree_snapshot["entries"][:80]
+    displayed_tree = (
+        "\n".join(entry["path"] + ("/" if entry["kind"] == "dir" else "") for entry in tree)
+        if compact else json.dumps(tree, ensure_ascii=False)
+    )
     context_messages: list[ChatInputMessage] = [
         {"role": "system", "content": system_prompt},
-        *[dict(message) for message in history[:-1][-6:]],
+        *[
+            {"role": message["role"], "content": message["content"][-900:]} if compact else dict(message)
+            for message in history[:-1][-(2 if compact else 6):]
+        ],
         {
             "role": "user",
             "content": (
                 f"User request:\n{user_latest}\n\n"
                 f"Workspace root: {workspace_root}\n"
-                f"Initial directory tree ({len(tree_snapshot['entries'])} entries):\n"
-                + json.dumps(tree_snapshot["entries"][:80], ensure_ascii=False)
                 + mentioned_block
+                + f"\n\nInitial directory sample ({len(tree)} entries):\n"
+                + displayed_tree
             ),
         },
     ]
@@ -126,6 +153,10 @@ async def run_workspace_chat_turn(
         "is_fallback": False,
     }
     sent_meta = False
+    initial_count = len(context_messages)
+    seen_reads: set[tuple] = set()
+    if compact:
+        max_steps = min(max_steps, 6)
 
     for note in mcp.notes if mcp else ():
         entry = {"step": 0, "tool": "mcp", "summary": note}
@@ -142,7 +173,11 @@ async def run_workspace_chat_turn(
             )
         step_reply = ""
         step_error = ""
-        async for ev in llm_runner(context_messages):
+        yield {"type": "workspace_status", "phase": "model", "step": step}
+        prompt_messages = context_messages
+        if compact and len(context_messages) > initial_count + 4:
+            prompt_messages = context_messages[:initial_count] + context_messages[-4:]
+        async for ev in llm_runner(prompt_messages):
             if ev["type"] == "meta":
                 last_meta = {
                     "model_used": str(ev.get("model_used") or ""),
@@ -164,13 +199,31 @@ async def run_workspace_chat_turn(
 
         decision = _parse_workspace_tool_json(step_reply)
         tool = str(decision.get("tool", "done")).strip().lower()
+        if tool in WORKSPACE_READ_TOOLS:
+            fields = {"list_files": ("path",), "search_text": ("query",), "read_file": ("path", "start_line", "end_line")}
+            signature = (tool, *(str(decision.get(field) or "").strip() for field in fields[tool]))
+            if signature in seen_reads:
+                context_messages.append({"role": "assistant", "content": step_reply})
+                context_messages.append({
+                    "role": "user",
+                    "content": "You already requested this exact read. Use the results, choose a narrower or different read, or answer now.",
+                })
+                continue
+            seen_reads.add(signature)
+            yield {"type": "workspace_status", "phase": "read", "step": step}
 
         if tool == "list_files":
             rel = str(decision.get("path") or ".")
             try:
-                res = list_workspace_tree(workspace_root, subpath=rel, max_entries=160, max_depth=4)
+                res = await asyncio.to_thread(
+                    list_workspace_tree, workspace_root, subpath=rel,
+                    max_entries=48 if compact else 160, max_depth=2 if compact else 4,
+                )
                 summary = f"Listed `{rel}` ({len(res['entries'])} entries)"
-                obs_json = json.dumps(res["entries"][:100], ensure_ascii=False)
+                obs_json = json.dumps({
+                    "entries": [item["path"] for item in res["entries"]] if compact else res["entries"][:100],
+                    "truncated": res["truncated"] or len(res["entries"]) > 100,
+                }, ensure_ascii=False)
             except Exception as exc:
                 summary = f"list_files `{rel}` error: {exc}"
                 obs_json = json.dumps({"error": str(exc)})
@@ -184,9 +237,12 @@ async def run_workspace_chat_turn(
         if tool == "search_text":
             q = str(decision.get("query") or "").strip()
             try:
-                res = search_workspace_text(workspace_root, q, max_matches=30)
+                res = await asyncio.to_thread(
+                    search_workspace_text, workspace_root, q,
+                    max_matches=8 if compact else 30, max_examined=700 if compact else 2000,
+                )
                 summary = f"Searched `{q}` ({len(res['matches'])} matches)"
-                obs_json = json.dumps(res["matches"], ensure_ascii=False)
+                obs_json = json.dumps(res, ensure_ascii=False)
             except Exception as exc:
                 summary = f"search_text `{q}` error: {exc}"
                 obs_json = json.dumps({"error": str(exc)})
@@ -250,8 +306,9 @@ async def run_workspace_chat_turn(
                 # Inside the try: model-supplied values like "ten" must not abort the stream.
                 s_line = int(decision.get("start_line") or 1)
                 e_line = int(decision.get("end_line") or 360)
-                res = read_workspace_file(
-                    workspace_root, rel, start_line=s_line, end_line=e_line, max_chars=16000
+                res = await asyncio.to_thread(
+                    read_workspace_file, workspace_root, rel, start_line=s_line, end_line=e_line,
+                    max_chars=2400 if compact else 16000, max_scan_bytes=1024 * 1024,
                 )
                 summary = f"Read `{res['path']}` (L{res['start_line']}-L{res['end_line']})"
                 obs_json = json.dumps(res, ensure_ascii=False)
@@ -328,7 +385,7 @@ async def run_workspace_chat_turn(
             "type": "done",
             "content": final_answer,
             **last_meta,
-            "latency_ms": 0.0,
+            "latency_ms": (time.perf_counter() - started) * 1000,
             "total_tokens": 0,
             "meta": {
                 "workspace_root": str(workspace_root),
@@ -339,14 +396,16 @@ async def run_workspace_chat_turn(
         return
 
     fallback_summary = (
-        f"Completed {len(tool_trace)} workspace read steps in `{workspace_root.name}`."
+        f"فحصت {len(tool_trace)} خطوة في `{workspace_root.name}` ووصلت لحد القراءة. حدّد الملف أو المجلد اللي تحب أكمل فيه."
+        if re.search("[\u0600-\u06ff]", user_latest)
+        else f"Reached the read limit after {len(tool_trace)} steps in `{workspace_root.name}`. Ask about a specific file or directory."
     )
     yield {"type": "delta", "content": fallback_summary}
     yield {
         "type": "done",
         "content": fallback_summary,
         **last_meta,
-        "latency_ms": 0.0,
+        "latency_ms": (time.perf_counter() - started) * 1000,
         "total_tokens": 0,
         "meta": {
             "workspace_root": str(workspace_root),

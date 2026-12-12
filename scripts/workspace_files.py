@@ -6,6 +6,7 @@ import difflib
 import os
 from pathlib import Path
 import stat
+import time
 from typing import Any, Iterator
 
 
@@ -122,24 +123,23 @@ def _validate_resolved_path(root: Path, resolved: Path, rel_path: str, *, allow_
 def _workspace_children(root: Path, current: Path) -> Iterator[tuple[Path, os.stat_result]]:
     """Filter both tree and search entries before following any directory links."""
     try:
-        children = list(current.iterdir())
+        with os.scandir(current) as children:
+            for entry in children:
+                child = current / entry.name
+                if child.name.lower() in IGNORED_DIRS | SENSITIVE_DIR_NAMES or is_sensitive_file(child):
+                    continue
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0):
+                        target = child.resolve(strict=True)
+                        _validate_resolved_path(root, target, str(child), allow_sensitive=False)
+                        info = target.stat()
+                except (OSError, ValueError, RuntimeError):
+                    continue
+                if stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode):
+                    yield child, info
     except OSError:
         return
-
-    for child in children:
-        if child.name in IGNORED_DIRS or child.name.lower() in SENSITIVE_DIR_NAMES or is_sensitive_file(child):
-            continue
-        try:
-            info = child.lstat()
-            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0):
-                # Junctions and symlinks can point outside the root or into a protected directory.
-                target = child.resolve(strict=True)
-                _validate_resolved_path(root, target, str(child), allow_sensitive=False)
-                info = target.stat()
-        except (OSError, ValueError, RuntimeError):
-            continue
-        if stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode):
-            yield child, info
 
 
 def list_workspace_tree(
@@ -202,13 +202,22 @@ def read_workspace_file(
     start_line: int = 1,
     end_line: int = 220,
     max_chars: int = 14000,
+    max_scan_bytes: int | None = None,
 ) -> dict[str, Any]:
     """Read a bounded slice of a workspace text file."""
     target = resolve_workspace_path(root, rel_path)
     if not target.is_file():
         raise ValueError(f"File not found: {rel_path}")
 
-    raw_bytes = target.read_bytes()
+    with target.open("rb") as source:
+        raw_bytes = source.read() if max_scan_bytes is None else source.read(max_scan_bytes + 1)
+    partial = max_scan_bytes is not None and len(raw_bytes) > max_scan_bytes
+    if partial:
+        raw_bytes = raw_bytes[:max_scan_bytes]
+        # A short UTF-8 slice can end in the middle of a character or line.
+        last_break = max(raw_bytes.rfind(b"\n"), raw_bytes.rfind(b"\r"))
+        if last_break >= 0:
+            raw_bytes = raw_bytes[:last_break + 1]
     if b"\x00" in raw_bytes[:2048]:
         raise ValueError(f"Binary file cannot be read as text: {rel_path}")
 
@@ -221,14 +230,14 @@ def read_workspace_file(
     rendered = "\n".join(
         f"{idx}: {line}" for idx, line in enumerate(slice_lines, start=s_line)
     )
-    truncated = False
+    truncated = partial
     if len(rendered) > max_chars:
         rendered = rendered[:max_chars] + "\n... [truncated]"
         truncated = True
     elif e_line < total_lines:
         truncated = True
 
-    return {
+    result = {
         "path": target.relative_to(root).as_posix(),
         "total_lines": total_lines,
         "start_line": s_line,
@@ -236,6 +245,11 @@ def read_workspace_file(
         "content": rendered,
         "truncated": truncated,
     }
+    if partial:
+        result["scan_limited"] = True
+        if s_line > total_lines:
+            result["content"] = "Requested lines were beyond the bounded read window."
+    return result
 
 
 def search_workspace_text(
@@ -243,6 +257,8 @@ def search_workspace_text(
     query: str,
     *,
     max_matches: int = 35,
+    max_examined: int = 2_000,
+    timeout_s: float = 4.0,
 ) -> dict[str, Any]:
     """Case-insensitive substring search across text files inside workspace root."""
     needle = query.strip()
@@ -250,24 +266,33 @@ def search_workspace_text(
         raise ValueError("Search query cannot be empty.")
     lower_needle = needle.lower()
     matches: list[dict[str, Any]] = []
+    examined = 0
+    truncated = False
+    deadline = time.monotonic() + timeout_s
 
     def _scan(current: Path, depth: int) -> None:
-        if depth > 6 or len(matches) >= max_matches:
+        nonlocal examined, truncated
+        if depth > 6 or truncated:
             return
-        children = sorted(_workspace_children(root, current), key=lambda item: item[0].name.lower())
-        for child, info in children:
-            if len(matches) >= max_matches:
+        for child, info in _workspace_children(root, current):
+            if len(matches) >= max_matches or examined >= max_examined or time.monotonic() >= deadline:
+                truncated = True
                 return
+            examined += 1
             if stat.S_ISDIR(info.st_mode):
                 _scan(child, depth + 1)
+                if truncated:
+                    return
                 continue
             if info.st_size > 512 * 1024:
                 continue
             try:
-                raw = child.read_bytes()
-            except OSError:
+                path = resolve_workspace_path(root, child.relative_to(root).as_posix())
+                with path.open("rb") as source:
+                    raw = source.read(512 * 1024 + 1)
+            except (OSError, ValueError):
                 continue
-            if b"\x00" in raw[:1024]:
+            if len(raw) > 512 * 1024 or b"\x00" in raw[:1024]:
                 continue
             rel = child.relative_to(root).as_posix()
             for line_no, line in enumerate(raw.decode("utf-8", errors="replace").splitlines(), start=1):
@@ -283,7 +308,7 @@ def search_workspace_text(
                         return
 
     _scan(root, 0)
-    return {"query": needle, "matches": matches}
+    return {"query": needle, "matches": matches, "truncated": truncated or len(matches) >= max_matches}
 
 
 def preview_file_write_diff(

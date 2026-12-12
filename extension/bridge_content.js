@@ -37,7 +37,7 @@
     ];
     for (const sel of challengeChecks) {
       try {
-        if (document.querySelector(sel)) {
+          if (Array.from(document.querySelectorAll(sel)).some(isVisible)) {
           return "Human verification / anti-bot challenge detected. Please complete it directly in this browser tab.";
         }
       } catch {}
@@ -46,13 +46,14 @@
     if (title.startsWith("just a moment") || (combined.includes("just a moment") && bodyText.length < 700)) {
       return "Cloudflare challenge detected. Please complete it directly in this browser tab.";
     }
+    const hasComposer = Boolean(queryFirstVisible(["#prompt-textarea", "textarea", "[contenteditable='true']"]));
     for (const phrase of CHALLENGE_PHRASES) {
-      if (combined.includes(phrase)) {
+      if (title.includes(phrase) || (!hasComposer && combined.includes(phrase))) {
         return `Verification check (${phrase}) detected. Complete it manually in this tab and retry.`;
       }
     }
 
-    if (document.querySelector("input[type='password']")) {
+    if (queryFirstVisible(["input[type='password']"])) {
       return "Sign-in screen detected. Please log in inside this tab first.";
     }
     return null;
@@ -106,11 +107,11 @@
     return results;
   }
 
-  function queryFirstVisible(selectors) {
+  function queryFirstVisible(selectors, predicate = () => true) {
     for (const sel of selectors || []) {
       try {
         for (const el of deepQuerySelectorAll(sel)) {
-          if (isVisible(el)) return el;
+          if (isVisible(el) && predicate(el)) return el;
         }
       } catch {}
     }
@@ -166,18 +167,79 @@
 
   function readResponseEntries(selector) {
     try {
-      return deepQuerySelectorAll(selector).map((el) => ({ el, text: extractResponseText(el) }));
+      return deepQuerySelectorAll(selector).slice(-24).filter(isVisible)
+        .map((el) => ({ el, text: extractResponseText(el) }));
     } catch {
       return [];
     }
   }
 
-  function readResponses(selectors) {
-    for (const sel of selectors || []) {
-      const texts = readResponseEntries(sel).map((entry) => entry.text).filter(Boolean);
-      if (texts.length > 0) return texts;
+  function enabledSendButton(selectors, input) {
+    const form = input.closest("form");
+    const enabled = (el) => !el.disabled && !el.closest("[aria-disabled='true']");
+    for (const scope of form ? [form, document] : [document]) {
+      for (const sel of selectors || []) {
+        const match = deepQuerySelectorAll(sel, scope).find(el => isVisible(el) && enabled(el));
+        if (match) return match;
+      }
     }
-    return [];
+    return null;
+  }
+
+  function visibleErrors(selectors) {
+    const messages = new Set();
+    for (const sel of selectors || []) {
+      for (const { text } of readResponseEntries(sel)) {
+        if (/something went wrong|error|unable to|failed|try again|حدث خطأ|حاول مرة/i.test(text)) messages.add(text);
+      }
+    }
+    return messages;
+  }
+
+  function freshReply(entries, before, submitted, prompt) {
+    if (!submitted) return "";
+    const nonEmpty = entries.filter(({ text }) => text);
+    const last = nonEmpty.at(-1);
+    if (!last || last.text.replace(/\s+/g, " ") === prompt.trim().replace(/\s+/g, " ")) return "";
+    const previous = before.texts.at(-1) || "";
+    if (nonEmpty.length > before.texts.length && !before.nodes.has(last.el)) return last.text;
+    if (last.text !== previous && !before.texts.includes(last.text)) {
+      return previous && last.text.startsWith(previous + "\n") ? last.text.slice(previous.length).trim() : last.text;
+    }
+    return "";
+  }
+
+  // ChatGPT virtualizes long chats. The number of rendered replies can stay
+  // constant even when the next turn repeats a previous tool call verbatim.
+  const CHATGPT_USER = "[data-talvt-turn-state] [data-content-search-unit-key$=':user']";
+  function watchChatGPTReply(prompt) {
+    const getUsers = () => Array.from(document.querySelectorAll(CHATGPT_USER));
+    const key = el => el.getAttribute("data-content-search-unit-key");
+    const previous = new Set(getUsers().map(key));
+    const prefix = prompt.trim().replace(/\s+/g, " ").slice(0, 100);
+    let tracked = Boolean(previous.size);
+    let scrolled = false;
+    return () => {
+      const user = getUsers().at(-1);
+      const turn = user?.closest("[data-talvt-turn-state]");
+      if (!turn) return tracked ? { text: "", pending: true } : null;
+      tracked = true;
+      if (previous.has(key(user)) || !user.innerText.trim().replace(/\s+/g, " ").startsWith(prefix)) {
+        return { text: "", pending: true };
+      }
+      const response = turn.querySelector("[data-chatgpt-assistant-response]");
+      if (!response) return { text: "", pending: true };
+      const body = response.querySelector("[data-markdown-text-style='assistant-message']")
+        || response.querySelector("[data-response-body]") || response;
+      if (!scrolled && body.getBoundingClientRect().top >= window.innerHeight) {
+        body.scrollIntoView({ block: "nearest" });
+        scrolled = true;
+      }
+      return {
+        text: isVisible(body) ? extractResponseText(body) : "",
+        pending: turn.getAttribute("data-talvt-turn-state") !== "complete",
+      };
+    };
   }
 
   function looksLikeCompleteJson(text) {
@@ -351,6 +413,9 @@
       }
 
       const selectors = adapter?.response_selectors || [];
+      const chatGPTReply = adapter?.id === "chatgpt" ? watchChatGPTReply(prompt) : null;
+      const expectsTool = prompt.includes("ALWAYS reply with exactly ONE valid JSON object");
+      const errorsBefore = visibleErrors(adapter?.error_selectors);
       const baseline = selectors.map((selector) => {
         const entries = readResponseEntries(selector);
         return { texts: entries.map((entry) => entry.text).filter(Boolean), nodes: new Set(entries.map((entry) => entry.el)) };
@@ -358,11 +423,11 @@
       setNativeInputValue(inputEl, prompt);
       draftWritten = true;
       let sendBtn;
-      const submitUntil = Date.now() + (attachment ? 10000 : 1000);
+      const submitUntil = Date.now() + (attachment ? 10000 : 2200);
       do {
         await wait(150);
         if (signal.aborted) return;
-        sendBtn = queryFirstVisible(adapter?.send_selectors || []);
+        sendBtn = enabledSendButton(adapter?.send_selectors, inputEl);
         if (sendBtn && !sendBtn.disabled && sendBtn.getAttribute("aria-disabled") !== "true") break;
       } while (Date.now() < submitUntil);
 
@@ -388,6 +453,7 @@
       let emitted = "";
       let sawGenerating = false;
       let sawReplyNode = false; // a new (possibly still empty) reply container appeared
+      let confirmedSubmission = false;
       const startedAt = Date.now();
       let lastChangeAt = startedAt;
       let lastGeneratingAt = 0;
@@ -409,6 +475,7 @@
         }
 
         const generating = isGenerating();
+        confirmedSubmission ||= generating || !inputEl.isConnected || !matchesDraft(inputEl, prompt);
         now = Date.now();
         if (generating) {
           sawGenerating = true;
@@ -421,20 +488,27 @@
           send({ type: "prompt_progress" });
         }
 
-        let latest = "";
-        for (let i = 0; i < selectors.length; i++) {
-          const before = baseline[i].texts;
+        const currentTurn = chatGPTReply?.();
+        if (currentTurn?.text) sawReplyNode = true;
+        let latest = currentTurn?.text || "";
+        for (let i = 0; currentTurn == null && i < selectors.length; i++) {
           const entries = readResponseEntries(selectors[i]);
           if (!sawReplyNode && entries.some((entry) => !baseline[i].nodes.has(entry.el))) sawReplyNode = true;
-          const current = entries.map((entry) => entry.text).filter(Boolean);
-          if (current.length > before.length) {
-            latest = current.at(-1);
-          } else if (adapter?.single_container && current.length && current.at(-1) !== before.at(-1)) {
-            const old = before.at(-1) || "";
-            const text = current.at(-1);
-            latest = old && text.startsWith(old + "\n") ? text.slice(old.length).trim() : text;
-          }
+          const appended = entries.some(entry => entry.text && !baseline[i].nodes.has(entry.el));
+          latest = freshReply(entries, baseline[i], confirmedSubmission || appended, prompt);
           if (latest) break;
+        }
+        // A lazy code block can show only its language label for several seconds.
+        if (expectsTool && currentTurn?.pending) latest = "";
+        if (expectsTool && (/^json$/i.test(latest) ||
+            (/^\{/.test(latest) && !looksLikeCompleteJson(latest)))) {
+          latest = "";
+        }
+        if (!emitted && [...visibleErrors(adapter?.error_selectors)].some(text => !errorsBefore.has(text))) {
+          throw new Error("The chat website showed an error after submission. Check the message on that tab and retry once resolved.");
+        }
+        if (!latest && !confirmedSubmission && !sawReplyNode && now - startedAt >= 6500) {
+          throw new Error("The website did not confirm Send. Check the draft and Send button in that tab.");
         }
 
         if (latest && latest !== emitted) {
@@ -450,6 +524,7 @@
 
         if (emitted) {
           const textStableFor = now - lastChangeAt;
+          if (currentTurn?.pending) continue;
           if (!generating) {
             // Text unchanged and stop button gone: the normal completion path.
             const quietFor = now - Math.max(lastChangeAt, lastGeneratingAt);

@@ -1,3 +1,5 @@
+import { detectSiteId } from "./site_detection.js";
+
 const DEFAULT_SETTINGS = {
   studioUrl: "http://127.0.0.1:4010",
   pairingToken: "",
@@ -16,24 +18,6 @@ let wsAuthRejected = false;
 let pingTimer = null;
 const pendingPrompts = new Map();
 
-const KNOWN_SITE_HOSTS = [
-  { id: "deepseek", pattern: "chat.deepseek.com" },
-  { id: "gemini", pattern: "gemini.google.com" },
-  { id: "chatgpt", pattern: "chatgpt.com" },
-  { id: "chatgpt", pattern: "chat.openai.com" },
-  { id: "claude", pattern: "claude.ai" },
-  { id: "qwen", pattern: "chat.qwen.ai" },
-  { id: "huggingchat", pattern: "huggingface.co/chat" },
-];
-
-function detectSiteId(url) {
-  const lower = (url || "").toLowerCase();
-  for (const entry of KNOWN_SITE_HOSTS) {
-    if (lower.includes(entry.pattern)) return entry.id;
-  }
-  return "custom";
-}
-
 async function getSettings() {
   const stored = await chrome.storage.local.get(Object.keys(DEFAULT_SETTINGS));
   return { ...DEFAULT_SETTINGS, ...stored };
@@ -42,7 +26,10 @@ async function getSettings() {
 async function collectAttachedTabsPayload() {
   const settings = await getSettings();
   const attached = settings.attachedTabs || {};
-  const allTabs = await chrome.tabs.query({});
+  const [allTabs, focused] = await Promise.all([
+    chrome.tabs.query({}),
+    chrome.windows.getLastFocused({ windowTypes: ["normal"] }).catch(() => null),
+  ]);
   const result = [];
 
   for (const tab of allTabs) {
@@ -51,18 +38,14 @@ async function collectAttachedTabsPayload() {
     const meta = attached[key];
     if (!meta) continue;
     const detected = detectSiteId(tab.url);
-    const adapterId =
-      meta.manualAdapter && meta.adapterId
-        ? meta.adapterId
-        : detected !== "custom"
-        ? detected
-        : meta.adapterId || "custom";
+    const adapterId = meta.manualAdapter && meta.adapterId ? meta.adapterId : detected;
     result.push({
       tab_id: key,
       title: tab.title || tab.url,
       url: tab.url,
       adapter_id: adapterId,
       manual_adapter: Boolean(meta.manualAdapter),
+      active: Boolean(tab.active && (!focused || tab.windowId === focused.id)),
       enabled: meta.enabled !== false,
       status: "ready",
     });
@@ -399,6 +382,10 @@ if (chrome.contextMenus?.onClicked) {
   });
 }
 
+chrome.tabs.onActivated.addListener(() => void sendTabSnapshot());
+chrome.windows.onFocusChanged.addListener((id) => {
+  if (id !== chrome.windows.WINDOW_ID_NONE) void sendTabSnapshot();
+});
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
   if (!changeInfo.url && !changeInfo.title && changeInfo.status !== "complete") return;
   const settings = await getSettings();
@@ -563,7 +550,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
       await chrome.storage.local.set({ attachedTabs: attached });
       await sendTabSnapshot();
-      sendResponse({ ok: true, attachedTabs: await collectAttachedTabsPayload() });
+      sendResponse({ ok: true, connected: wsConnected, attachedTabs: await collectAttachedTabsPayload() });
     });
     return true;
   }

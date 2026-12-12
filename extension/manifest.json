@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "SmartCore Studio Companion & Web Bridge",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Side-panel AI companion for any webpage plus a secure local Web Chat Bridge to your SmartCore Studio desktop app.",
   "permissions": [
     "activeTab",

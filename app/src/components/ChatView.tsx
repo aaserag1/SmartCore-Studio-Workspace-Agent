@@ -101,6 +101,7 @@ export function ChatView({
   const { mcpServers, activeMcp, mcpMenuOpen, setMcpMenuOpen, toggleMcpServer } = useMcpSelection();
   const [streamingText, setStreamingText] = useState("");
   const [streamingTrace, setStreamingTrace] = useState<Array<{ step: number; tool: string; summary: string }>>([]);
+  const [workspacePhase, setWorkspacePhase] = useState<{ phase: string; step: number } | null>(null);
   const [streamingPending, setStreamingPending] = useState<WorkspaceAction[]>([]);
   const [streamMeta, setStreamMeta] = useState<Record<string, unknown> | null>(null);
   const [sending, setSending] = useState(false);
@@ -345,6 +346,7 @@ export function ChatView({
     setAtBottom(true);
     setStreamingText("");
     setStreamingTrace([]);
+    setWorkspacePhase(null);
     setStreamingPending([]);
     setStreamMeta(null);
 
@@ -397,6 +399,8 @@ export function ChatView({
         (ev) => {
           if (ev.type === "meta") {
             setStreamMeta(ev);
+          } else if (ev.type === "workspace_status" && typeof ev.phase === "string") {
+            setWorkspacePhase({ phase: ev.phase, step: Number(ev.step ?? 0) });
           } else if (ev.type === "tool_log") {
             setStreamingTrace((prev) => [
               ...prev,
@@ -443,6 +447,7 @@ export function ChatView({
       abortRef.current = null;
       setStreamingText("");
       setStreamingTrace([]);
+      setWorkspacePhase(null);
       setStreamingPending([]);
       setStreamMeta(null);
       setSending(false);
@@ -503,7 +508,8 @@ export function ChatView({
           handlePickFolder={handlePickFolder}
           onClearWorkspace={onClearWorkspace}
           onInsertFile={(path) => {
-            setInput((prev) => (prev ? `${prev} @${path} ` : `@${path} `));
+            const mention = /[\s"]/u.test(path) ? `@${JSON.stringify(path)}` : `@${path}`;
+            setInput((prev) => (prev ? `${prev} ${mention} ` : `${mention} `));
             textareaRef.current?.focus();
           }}
           setPreviewFile={setPreviewFile}
@@ -589,6 +595,13 @@ export function ChatView({
                 <Message key={msg.id} message={msg} {...messageProps} />
               ))}
               {showStreaming && (
+                <>
+                {workspacePhase && !streamingText && (
+                  <p role="status" className="mb-2 text-xs text-fg-muted">
+                    {t[`workspacePhase_${workspacePhase.phase}`]}
+                    {workspacePhase.step > 0 && <bdi> · {workspacePhase.step}</bdi>}
+                  </p>
+                )}
                 <Message
                   streaming
                   message={{
@@ -608,6 +621,7 @@ export function ChatView({
                   }}
                   {...messageProps}
                 />
+                </>
               )}
             </div>
           )}

@@ -34,7 +34,10 @@ class LocalInference:
             )
         self.binary = runtime_dir / executable
         self.weights = data_root / ".smartcore" / "models" / f"{MODEL_NAME}.gguf"
-        self.import_source = Path.home() / ".ollama" / "models" / "blobs" / f"sha256-{OLLAMA_SHA}"
+        try:
+            self.import_source = Path.home() / ".ollama" / "models" / "blobs" / f"sha256-{OLLAMA_SHA}"
+        except RuntimeError:
+            self.import_source = None
         self._install_lock = threading.Lock()
         self._process_lock = threading.Lock()
         self._worker: threading.Thread | None = None
@@ -59,7 +62,7 @@ class LocalInference:
         return not self._invalid_weights and self.binary.is_file() and self._has_size(self.weights, (DOWNLOAD_SIZE, OLLAMA_SIZE))
 
     def _can_import(self) -> bool:
-        return not self._invalid_import and self._has_size(self.import_source, (OLLAMA_SIZE,))
+        return self.import_source is not None and not self._invalid_import and self._has_size(self.import_source, (OLLAMA_SIZE,))
 
     def status(self) -> dict:
         ready = self.ready()
@@ -104,7 +107,7 @@ class LocalInference:
                 return
             temporary.unlink(missing_ok=True)
             with temporary.open("xb") as output:
-                if reuse:
+                if reuse and self.import_source is not None:
                     with self.import_source.open("rb") as source:
                         self._copy(iter(lambda: source.read(1024 * 1024), b""), output, expected_sha)
                 else:

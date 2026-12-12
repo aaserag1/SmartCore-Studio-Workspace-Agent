@@ -25,12 +25,75 @@ from workspace_agent import (  # noqa: E402
     list_workspace_tree,
     read_workspace_file,
     resolve_workspace_path,
+    run_workspace_chat_turn,
     search_workspace_text,
     validate_workspace_root,
 )
 
 
 class WorkspaceSandboxUnitTests(unittest.TestCase):
+    def test_bounded_read_and_search_report_incomplete_scan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "notes.txt").write_text("line\n" * 100, encoding="utf-8")
+            short = read_workspace_file(root, "notes.txt", max_scan_bytes=64, max_chars=60)
+            self.assertTrue(short["scan_limited"])
+            self.assertTrue(short["truncated"])
+            for index in range(10):
+                (root / f"file-{index}.txt").write_text("ordinary", encoding="utf-8")
+            result = search_workspace_text(root, "missing", max_examined=2)
+            self.assertEqual(result["matches"], [])
+            self.assertTrue(result["truncated"])
+
+    def test_compact_turn_reports_progress_and_deduplicates_reads(self) -> None:
+        async def exercise(root: Path) -> None:
+            (root / "notes.txt").write_text(("content " * 70 + "\n") * 150, encoding="utf-8")
+            requested = iter([
+                '{"tool":"read_file","path":"notes.txt"}',
+                '{"tool":"read_file","path":"notes.txt"}',
+                '{"tool":"done","answer":"Done"}',
+            ])
+            async def model(messages):
+                if any("Tool result (read_file)" in item["content"] for item in messages):
+                    self.assertLess(max(len(item["content"]) for item in messages), 2800)
+                yield {"type": "done", "content": next(requested)}
+
+            events = [event async for event in run_workspace_chat_turn(
+                workspace_manager=WorkspaceManager(state_path=root / "state.json"),
+                workspace_root=root, conversation_id="test", history=[{"role": "user", "content": "Read the notes"}],
+                allow_mutations=False, llm_runner=model, compact=True,
+            )]
+            self.assertEqual(events[0]["phase"], "scan")
+            self.assertEqual(sum(event.get("tool") == "read_file" for event in events), 1)
+            self.assertEqual(events[-1]["content"], "Done")
+            self.assertGreater(events[-1]["latency_ms"], 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(exercise(Path(tmp).resolve()))
+
+    def test_compact_turn_loads_explicit_file_outside_initial_sample(self) -> None:
+        async def exercise(root: Path) -> None:
+            for index in range(20):
+                (root / f"draft-{index}.txt").touch()
+            (root / "release notes.txt").write_text("Status: Ready", encoding="utf-8")
+
+            async def model(messages):
+                prompt = messages[-1]["content"]
+                excerpts, sample = prompt.split("Initial directory sample", 1)
+                self.assertIn("Status: Ready", excerpts)
+                self.assertNotIn("release notes.txt", sample)
+                yield {"type": "done", "content": '{"tool":"done","answer":"Ready"}'}
+
+            events = [event async for event in run_workspace_chat_turn(
+                workspace_manager=WorkspaceManager(state_path=root / "state.json"), workspace_root=root,
+                conversation_id="test", history=[{"role": "user", "content": 'Read @"release notes.txt"'}],
+                allow_mutations=False, llm_runner=model, compact=True,
+            )]
+            self.assertEqual(events[-1]["content"], "Ready")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(exercise(Path(tmp).resolve()))
+
     def test_validate_and_resolve_blocks_traversal_and_secrets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp) / "project"

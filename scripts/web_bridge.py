@@ -44,6 +44,7 @@ class BridgeTabState:
     status: str = "ready"
     last_error: str = ""
     image_attachments: bool = False
+    active: bool = False
     updated_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
     @property
@@ -68,6 +69,7 @@ class BridgeTabState:
             "status": self.status,
             "last_error": self.last_error,
             "image_attachments": self.image_attachments,
+            "active": self.active,
             "updated_at": self.updated_at,
         }
 
@@ -163,12 +165,13 @@ class WebBridgeManager:
                     elif detected_id != "custom":
                         adapter_id = detected_id
                     else:
-                        adapter_id = raw_adapter if raw_adapter in adapters else "custom"
+                        adapter_id = "custom"
                     title = str(item.get("title") or url)[:120]
                     tab = previous.get(raw_tab_id) or BridgeTabState(raw_tab_id, conn_id, title, url, adapter_id)
                     tab.title, tab.url, tab.adapter_id = title, url, adapter_id
                     tab.enabled = bool(item.get("enabled", True))
                     tab.image_attachments = payload.get("image_attachments") is True
+                    tab.active = item.get("active") is True
                     refreshed.add(raw_tab_id)
                     self._tabs[tab.target_id] = tab
             for tab_id, tab in previous.items():
@@ -317,7 +320,10 @@ class WebBridgeManager:
             )
 
         if not selector or selector == "auto":
-            # Prefer ready extension tabs first, then persistent Playwright session
+            active = next((t for t in enabled_targets if t["source"] == "extension" and t.get("active")), None)
+            if active is not None:
+                return active
+            # Older extensions do not announce tab activation.
             ext_ready = [
                 t for t in enabled_targets if t["source"] == "extension" and t["status"] == "ready"
             ]

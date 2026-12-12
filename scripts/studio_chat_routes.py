@@ -408,7 +408,7 @@ def create_chat_router(
 
             if body.workspace_root and body.workspace_root.strip():
                 try:
-                    ws_root = validate_workspace_root(body.workspace_root)
+                    ws_root = await asyncio.to_thread(validate_workspace_root, body.workspace_root)
                 except ValueError as exc:
                     yield {"type": "error", "message": str(exc)}
                     return
@@ -422,6 +422,7 @@ def create_chat_router(
                     llm_runner=run_agent_model,
                     skill_registry=skill_registry,
                     mcp=mcp_ctx,
+                    compact=body.model in (FREE_MODEL, LOCAL_MODEL),
                 ):
                     yield event
                 return

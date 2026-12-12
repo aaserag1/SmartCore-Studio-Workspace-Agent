@@ -18,18 +18,23 @@ DEFAULT_WEB_ADAPTERS: dict[str, dict[str, Any]] = {
             "[contenteditable='true'][role='textbox']",
         ],
         "send_selectors": [
-            "div[role='button'][aria-disabled='false']:has(svg)",
             "button[aria-label*='Send' i]",
+            "[role='button'][aria-label*='Send' i]",
+            "[role='button'][aria-label*='إرسال']",
             "button[type='submit']",
+            "div[role='button'][aria-disabled='false']:has(svg)",
         ],
         "response_selectors": [
+            "[data-message-author-role='assistant'] .ds-markdown",
+            "[data-testid='assistant-message'] .ds-markdown",
             ".ds-markdown",
             "[data-testid='assistant-message']",
             ".fbb737a4",
         ],
         "stop_selectors": [
             "[aria-label*='Stop' i]",
-            "button:has-text('Stop')",
+            "[role='button'][title*='Stop' i]",
+            "[aria-label*='إيقاف']",
         ],
         "submit_on_enter": True,
         "builtin": True,
@@ -80,22 +85,37 @@ DEFAULT_WEB_ADAPTERS: dict[str, dict[str, Any]] = {
         "url": "https://chatgpt.com",
         "host_patterns": ["chatgpt.com", "chat.openai.com"],
         "input_selectors": [
-            "#prompt-textarea",
             "div[contenteditable='true']#prompt-textarea",
+            "#prompt-textarea",
+            "form [contenteditable='true'][role='textbox']",
             "textarea[data-id='root']",
             "textarea",
         ],
         "send_selectors": [
             "button[data-testid='send-button']",
+            "button#composer-submit-button:not([data-testid='stop-button']):not([aria-label*='Stop' i]):not([aria-label*='إيقاف'])",
+            "form button[aria-label*='إرسال']",
             "button[aria-label*='Send' i]",
         ],
         "response_selectors": [
+            "[data-chatgpt-assistant-response] [data-markdown-text-style='assistant-message']",
+            "[data-chatgpt-assistant-response] [data-response-body]",
             "[data-message-author-role='assistant'] .markdown",
+            "[data-turn='assistant'] [data-message-author-role='assistant']",
+            "[data-turn='assistant'] .markdown",
             "[data-message-author-role='assistant']",
+            "[data-turn='assistant']",
+            "[data-chatgpt-assistant-response]",
+        ],
+        "error_selectors": [
+            "[data-testid='conversation-error']",
+            "[data-testid='regenerate-error']",
+            "main [role='alert']",
         ],
         "stop_selectors": [
             "button[data-testid='stop-button']",
-            "button[aria-label*='Stop' i]",
+            "button#composer-submit-button[aria-label*='Stop' i]",
+            "button#composer-submit-button[aria-label*='إيقاف']",
         ],
         "submit_on_enter": True,
         "builtin": True,
@@ -195,10 +215,13 @@ DEFAULT_WEB_ADAPTERS: dict[str, dict[str, Any]] = {
         ],
         "response_selectors": [
             "[data-message-author-role='assistant']",
+            "[data-message-role='assistant']",
             "[data-role='assistant']",
+            "[data-author='assistant']",
+            "[data-testid='assistant-message']",
+            "[data-turn='assistant']",
             ".assistant-message",
-            ".markdown-body",
-            "article",
+            ".message.assistant",
         ],
         "stop_selectors": [
             "button[data-testid='stop-button']",
@@ -239,14 +262,21 @@ def detect_site_adapter_id(
     if not lower_url:
         return "custom"
     parsed = urlparse(lower_url if "://" in lower_url else f"https://{lower_url}")
-    host_and_path = f"{parsed.netloc}{parsed.path}"
+    host = parsed.hostname or ""
     for adapter_id, spec in registry.items():
         if adapter_id == "custom":
             continue
         patterns = spec.get("host_patterns") or []
         for pattern in patterns:
             pat = str(pattern).strip().lower()
-            if pat and (pat in parsed.netloc or pat in host_and_path):
+            if not pat:
+                continue
+            match = urlparse(pat if "://" in pat else f"https://{pat}")
+            domain = (match.hostname or "").removeprefix("*.")
+            prefix = match.path.rstrip("/")
+            if domain and (host == domain or host.endswith("." + domain)) and (
+                not prefix or parsed.path == prefix or parsed.path.startswith(prefix + "/")
+            ):
                 return str(adapter_id)
     return "custom"
 

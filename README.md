@@ -10,6 +10,14 @@
 
 Run the installer and open **SmartCore Studio** from Start. To upgrade, quit Studio from the system tray and run the installer in the existing installation location. Studio keeps conversations and settings in its user data folder. The installer includes the desktop app, local backend, and browser extension files.
 
+**New in v2.0.1**
+
+- The ChatGPT bridge tracks replies by conversation turn and waits for complete JSON tool calls. Repeated file requests and consecutive tool steps work even when ChatGPT reuses the visible message list.
+- Bridge reply detection is more reliable in DeepSeek. Auto selects the active paired tab and can use the generic adapter on compatible sites.
+- Folder scans and text searches run without blocking the chat. Studio shows scan, read and model progress, and sends a smaller context to local Qwen.
+
+If you loaded the browser extension from a folder, reload SmartCore Companion from the browser’s extensions page after updating its files, then refresh the linked chat tab.
+
 **The headline idea:** you already have powerful chat models open in your browser — Gemini, ChatGPT, Claude, DeepSeek. On their own they are trapped in the tab: the most you can do is upload a file, wait for an answer, and copy-paste it back yourself. **SmartCore Studio breaks that wall.** A browser extension connects the chat tab you are already signed in to, over a local WebSocket, to a harness running on your own device — and the plain chat model becomes a **workspace agent**: it sees your project folder, reads and searches your files, proposes edits, and runs actions on your machine, with every write or command waiting for your explicit approval first.
 
 No API key needed for the bridged model — it uses the web session you already have open.
