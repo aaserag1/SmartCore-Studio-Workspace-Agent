@@ -63,7 +63,7 @@ flowchart TD
         Approval["قائمة الموافقة البشرية<br/>التعديلات والأوامر بتقف هنا"]
         Files[("فولدر مساحة عملك<br/>+ إجراءات نظام التشغيل")]
         Gateway["بوابة LLM (اختيارية)<br/>LiteLLM, config.yaml :4000"]
-        UI["واجهة Studio / تطبيق الديسكتوب<br/>app/ React + desktop/ Electron"]
+        UI["واجهة Studio<br/>app/ React"]
     end
 
     Ext <-->|"WebSocket /api/bridge/ws<br/>توكن الربط"| Bridge
@@ -79,9 +79,9 @@ flowchart TD
 
 ## مميزات داعمة
 
-**Studio (واجهة ويب + تطبيق ديسكتوب)**
+**Studio (واجهة الويب)**
 
-- واجهة ثنائية اللغة: عربي RTL / إنجليزي LTR (React + TypeScript، بناء Vite)، غلاف Electron للديسكتوب مع أيقونة نظام وسكربت بناء ويندوز (`desktop/build-win.ps1`).
+- واجهة ثنائية اللغة: عربي RTL / إنجليزي LTR (React + TypeScript، بناء Vite).
 - دردشة متعددة النماذج (نماذج API ونماذج ويب مربوطة جنب بعض)، خزنة مفاتيح محلية، لوحة تحكم برسوم موثوقية، استوديو صور وفيديو (بمفتاحك).
 - استخدم **Skills** لتشغيل خطوات قابلة لإعادة الاستخدام. تقدر تضيف مهارة للمشروع في `.smartcore/skills/<name>/SKILL.md` داخل المجلد المربوط.
 - اربط خوادم **MCP** من **التكاملات والفحص** عبر stdio محلي أو HTTP/SSE. Studio بيطلب موافقتك عند تشغيل أداة تتطلبها.
@@ -105,7 +105,7 @@ flowchart TD
 
 لبناء نسخة ويندوز، شغّل `scripts/package-local-inference.ps1` وأضف مجلد المحرّك الناتج باسم `local-inference` بجانب `smartcore-backend.exe`. ملفات النموذج بتتخزن في مجلد بيانات Studio.
 
-اختار **SmartCore Free** من قائمة النماذج في الشات. أضف مفتاح OpenRouter في خزنة المفاتيح أو شغّل Ollama بنموذج محادثة مثبّت محليًا على `127.0.0.1:11434`. الشات بيشتغل حتى لو البوابة مقفولة. للربط ببرنامج تاني استخدم المعرّف `smartcore-free` والمفتاح الرئيسي المحلي مع `/v1/chat/completions` في Studio أو بوابة الديسكتوب المدمجة. المعرّف ده مستقل عن إعدادات LiteLLM المنفصلة.
+اختار **SmartCore Free** من قائمة النماذج في الشات. أضف مفتاح OpenRouter في خزنة المفاتيح أو شغّل Ollama بنموذج محادثة مثبّت محليًا على `127.0.0.1:11434`. الشات بيشتغل حتى لو البوابة مقفولة. للربط ببرنامج تاني استخدم المعرّف `smartcore-free` والمفتاح الرئيسي المحلي مع `/v1/chat/completions` في Studio أو البوابة المدمجة. المعرّف ده مستقل عن إعدادات LiteLLM المنفصلة.
 
 - المحرك بيرتّب النماذج حسب نوع المهمة والقدرات والسرعة ونجاح الردود وتقييماتك المحلية. تحليل الصور يحتاج نموذج بيدعم الصور. تقدر تغيّر تقييمك أو تلغيه، وبيأثر على ترتيب المهام المشابهة.
 - لو فيه مفتاح OpenRouter، سياق المحادثة ممكن يتبعت للنماذج المجانية هناك أولًا. المحرك بيستخدم المفتاح الرئيسي للمزوّد، وبيراجع [الكتالوج المجاني](https://openrouter.ai/docs/guides/routing/routers/free-router) كل خمس دقايق أثناء الاستخدام، وبيحط سقف صفر لسعر الإدخال والإخراج والطلب. الشريط بيعرض [الحصة اليومية](https://openrouter.ai/docs/api/reference/limits) لما تكون متاحة. حالة التوفر مبنية على الكتالوج وفترة الانتظار من غير إرسال طلب تجريبي لكل نموذج.
@@ -178,21 +178,6 @@ npm run build
 cd ..
 python scripts/studio_api.py --open
 ```
-
-أو شغّل تطبيق Electron لسطح المكتب (مع أيقونة شريط النظام):
-
-```bash
-cd desktop
-npm install
-npm start
-```
-
-لبناء مثبّت ويندوز مستقل (`.exe`) ونسخة محمولة:
-
-```powershell
-.\desktop\build-win.ps1
-```
-
 
 ### 4.5. اربط محادثة من المتصفح
 
@@ -282,7 +267,6 @@ python scripts/check_config.py config.yaml --env-file .env --check-env
 │       │   └── mcp/      # Server editor, launch preview and tool controls
 │       ├── api.ts        # HTTP API client for the Studio backend
 │       └── i18n.ts       # Arabic/English strings
-├── desktop/              # Electron shell (tray, Windows packaging via build-win.ps1)
 ├── extension/            # Chrome/Edge MV3 side-panel companion + Web Chat Bridge
 │   ├── bridge_content.js # Prompt submission and response streaming
 │   └── page_companion.js # Page context and floating assistant

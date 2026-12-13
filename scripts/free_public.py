@@ -12,7 +12,7 @@ HORDE = "https://aihorde.net/api/v2/generate/chat"
 HORDE_MODEL = "koboldcpp/Llama-3.2-3B-Instruct"
 HORDE_HEADERS = {
     "apikey": "0000000000",  # AI Horde's shared anonymous key, never an account credential.
-    "Client-Agent": "SmartCore:2.0.0:github.com/aaserag1/SmartCore-Studio-Workspace-Agent",
+    "Client-Agent": "SmartCore:2.0.1:github.com/aaserag1/SmartCore-Studio-Workspace-Agent",
 }
 _JOB_ID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
 

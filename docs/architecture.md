@@ -2,14 +2,13 @@
 
 ## Overview
 
-SmartCore is a local OpenAI-compatible LLM gateway with a bilingual desktop/web control plane. The gateway routes requests through LiteLLM; SmartCore Studio manages local configuration and adds chat, provider-key management, diagnostics, browser integration, media tools, and optional computer/workspace agents.
+SmartCore is a local OpenAI-compatible LLM gateway with a bilingual web control plane. The gateway routes requests through LiteLLM; SmartCore Studio manages local configuration and adds chat, provider-key management, Free Engine / local GGUF routing, Key Health diagnostics, Skills, MCP integration, browser integration, media tools, and optional computer/workspace agents.
 
 ## Main components
 
 - **Gateway configuration** (`config.yaml`, `scripts/start_proxy.py`, `scripts/check_config.py`, `scripts/presets.py`): defines model deployments, provider environment-variable references, retries, and fallback routes. Presets generate/select routing configurations without placing provider secrets in YAML.
-- **Studio backend** (`scripts/studio_api.py`): FastAPI app composition and Studio routes for settings, keys, diagnostics, stats, chats, browser/extension bridge, media, workspace, and computer-use features. Request schemas are in `scripts/studio_models.py`; gateway process management and local settings persistence are in `scripts/studio_runtime.py`; gateway, provider-key, settings, diagnostics, presets, and stats endpoints are in `scripts/studio_admin_routes.py`; chat/tool routing, workspace, computer, browser, media, extension bridge, WebSocket, and Studio `/v1` routes are registered from focused route modules (`scripts/studio_chat_routes.py`, `scripts/studio_workspace_routes.py`, `scripts/studio_computer_routes.py`, `scripts/studio_browser_routes.py`, `scripts/studio_media_routes.py`, and `scripts/studio_bridge_routes.py`); the built-in OpenAI-compatible gateway app and response formatting are in `scripts/studio_gateway_api.py`; domain services live in their own modules under `scripts/`.
+- **Studio backend** (`scripts/studio_api.py`): FastAPI app composition and Studio routes for settings, keys, diagnostics, stats, chats, browser/extension bridge, media, workspace, MCP, skills, and computer-use features. Request schemas are in `scripts/studio_models.py`; gateway process management and local settings persistence are in `scripts/studio_runtime.py`; gateway, provider-key, key-health, settings, diagnostics, presets, and stats endpoints are in `scripts/studio_admin_routes.py`; chat/tool routing, workspace, computer, browser, media, extension bridge, WebSocket, MCP, skills, and Studio `/v1` routes are registered from focused route modules (`scripts/studio_chat_routes.py`, `scripts/studio_workspace_routes.py`, `scripts/studio_computer_routes.py`, `scripts/studio_browser_routes.py`, `scripts/studio_media_routes.py`, `scripts/studio_bridge_routes.py`, `scripts/studio_mcp_routes.py`, and `scripts/studio_skills_routes.py`); Free Engine routing, local GGUF inference (`llama-server`), and Key Health checks live in `scripts/free_engine.py`, `scripts/local_inference.py`, and `scripts/key_health.py`; the built-in OpenAI-compatible gateway app and response formatting are in `scripts/studio_gateway_api.py`; domain services live in their own modules under `scripts/`.
 - **Web UI** (`app/src/`): React + TypeScript interface built with Vite into `app/dist/`; `app/src/api.ts` is its HTTP API client. The UI supports Arabic RTL and English LTR.
-- **Desktop shell** (`desktop/`): Electron launches the Studio backend on loopback and opens the built UI. The packaged Windows app uses a bundled backend and stores writable user data in the application workspace.
 - **Browser extension** (`extension/`): Chrome/Edge Manifest V3 side panel and page bridge. Pairing tokens protect the extension-to-Studio bridge; bridge model calls can use configured local models or paired web tabs.
 
 ## Request flow
@@ -23,7 +22,7 @@ SmartCore is a local OpenAI-compatible LLM gateway with a bilingual desktop/web 
 
 - Keep provider credentials and the gateway master key in the local `.env`; `config.yaml` should reference secrets via `os.environ/...`, never contain actual keys.
 - `.smartcore/` holds local runtime state such as settings, conversations, metrics, media metadata, and bridge/workspace state; it should not be committed.
-- For the packaged desktop app, writable configuration and state are kept in its user-data workspace rather than inside packaged resources.
+- Pass `--data-dir` to `scripts/studio_api.py` (or use packaged builds) to store `.env`, `config.yaml`, and `.smartcore/` in a separate writable workspace directory.
 - `MINDGATE_CONTEXT.md` is generated local agent context and is intentionally excluded from version control. Shared, maintained architecture belongs in this document.
 
 ## Security boundaries
@@ -36,6 +35,6 @@ SmartCore is a local OpenAI-compatible LLM gateway with a bilingual desktop/web 
 
 - Backend tests: `python -m unittest discover -s tests`
 - Frontend production build: from `app/`, run `npm run build`
-- Windows desktop packaging: see `desktop/build-win.ps1`
+- Extension syntax check: `node --check` on `extension/*.js`
 
 Update this document when component boundaries, data locations, or security assumptions change. Keep generated context, personal machine paths, credentials, and unrelated project notes out of this file.
