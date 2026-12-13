@@ -143,7 +143,7 @@ def create_gateway_app(
     env_file = env_path or (project_root / ".env")
     stats_logger = SmartCoreMetricsLogger(db_path=stats_db_path)
 
-    gw_app = FastAPI(title="SmartCore Built-in OpenAI Gateway", version="2.0.0")
+    gw_app = FastAPI(title="SmartCore Built-in OpenAI Gateway", version="2.0.1")
 
     def _require_master_key(authorization: str | None) -> dict[str, str]:
         env_map = _effective_env(env_file)

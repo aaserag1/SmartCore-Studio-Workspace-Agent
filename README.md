@@ -61,7 +61,7 @@ flowchart TD
         Approval["Human Approval Queue<br/>edits & commands pause here"]
         Files[("Your workspace folder<br/>+ OS actions")]
         Gateway["LLM Gateway (optional)<br/>LiteLLM, config.yaml :4000"]
-        UI["Studio UI / Desktop App<br/>app/ React + desktop/ Electron"]
+        UI["Studio Web UI<br/>app/ React"]
     end
 
     Ext <-->|"WebSocket /api/bridge/ws<br/>pairing token"| Bridge
@@ -77,9 +77,9 @@ flowchart TD
 
 ## Supporting features
 
-**Studio (web UI + desktop app)**
+**Studio (web UI)**
 
-- Bilingual interface: Arabic RTL / English LTR (React + TypeScript, built with Vite), Electron desktop shell with system tray and a Windows build script (`desktop/build-win.ps1`).
+- Bilingual interface: Arabic RTL / English LTR (React + TypeScript, built with Vite).
 - Multi-model chat (API models and bridged web models side by side), Key Vault for local provider keys, dashboard with reliability charts, Image/Video Studio (bring your own key).
 - Use **Skills** for reusable workflows. Add a project skill at `.smartcore/skills/<name>/SKILL.md` in an attached workspace.
 - Connect **MCP** servers from **Integrations & Doctor** over local stdio or HTTP/SSE. Studio requests approval when an MCP tool requires it.
@@ -103,7 +103,7 @@ Choose **Local in Studio · Qwen3 1.7B** for local inference. Use the model pane
 
 For a Windows build, run `scripts/package-local-inference.ps1` and package the resulting runtime directory as `local-inference` next to `smartcore-backend.exe`. The model weights are managed separately under the Studio profile.
 
-Choose **SmartCore Free** in Chat. Add an OpenRouter key in Key Vault or start Ollama with an installed local chat model at `127.0.0.1:11434`. Chat also works with the gateway stopped. The same model ID, `smartcore-free`, is available through Studio and the built-in desktop gateway at `/v1/chat/completions` with the local master key. This alias is independent of standalone LiteLLM configurations.
+Choose **SmartCore Free** in Chat. Add an OpenRouter key in Key Vault or start Ollama with an installed local chat model at `127.0.0.1:11434`. Chat also works with the gateway stopped. The same model ID, `smartcore-free`, is available through Studio and the built-in gateway at `/v1/chat/completions` with the local master key. This alias is independent of standalone LiteLLM configurations.
 
 - The engine ranks free routes by task, supported features, recent speed, response success and your local ratings. Vision needs image support. Ratings guide future choices for similar tasks and can be changed or removed.
 - With an OpenRouter key, chat history may go to free OpenRouter models first. The engine uses the primary key, checks the [free catalog](https://openrouter.ai/docs/guides/routing/routers/free-router) every five minutes while active, and caps prompt, completion and request prices at zero. The panel shows the [daily quota](https://openrouter.ai/docs/api/reference/limits) when available. Availability reflects discovery and cooldowns, not a live inference test.
@@ -176,21 +176,6 @@ npm run build
 cd ..
 python scripts/studio_api.py --open
 ```
-
-Or launch the Electron desktop app (with system tray):
-
-```bash
-cd desktop
-npm install
-npm start
-```
-
-Build a standalone Windows installer (`.exe`) and portable binary:
-
-```powershell
-.\desktop\build-win.ps1
-```
-
 
 ### 4.5. Connect a browser chat
 
@@ -280,7 +265,6 @@ Local runtime state (settings, conversations, metrics, media metadata, bridge/wo
 │       │   └── mcp/      # Server editor, launch preview and tool controls
 │       ├── api.ts        # HTTP API client for the Studio backend
 │       └── i18n.ts       # Arabic/English strings
-├── desktop/              # Electron shell (tray, Windows packaging via build-win.ps1)
 ├── extension/            # Chrome/Edge MV3 side-panel companion + Web Chat Bridge
 │   ├── bridge_content.js # Prompt submission and response streaming
 │   └── page_companion.js # Page context and floating assistant
