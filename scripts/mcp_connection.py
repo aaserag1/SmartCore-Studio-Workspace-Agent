@@ -97,7 +97,7 @@ class McpConnection:
             async with AsyncExitStack() as stack:
                 read, write = await self._open_transport(stack)
                 session = await stack.enter_async_context(
-                    ClientSession(read, write, client_info=Implementation(name=CLIENT_NAME, version="2.0.1"))
+                    ClientSession(read, write, client_info=Implementation(name=CLIENT_NAME, version="2.0.2"))
                 )
                 init = await session.initialize()
                 info = init.model_dump(by_alias=True, exclude_none=True)

@@ -12,11 +12,11 @@
 
 شغّل المثبّت وافتح **SmartCore Studio** من قائمة Start. لو بتحدّث تثبيت موجود، اقفل Studio من قائمة الأيقونة في منطقة الإشعارات وشغّل المثبّت على نفس مسار التثبيت. Studio بيحتفظ بالمحادثات والإعدادات في مجلد بيانات المستخدم. المثبّت بيضم تطبيق الديسكتوب والخادم المحلي وملفات إضافة المتصفح.
 
-**الجديد في v2.0.1**
+**الجديد في v2.0.2**
 
-- جسر ChatGPT بيتتبّع كل رد مع رسالته وبيستنى اكتمال أوامر الأدوات بصيغة JSON. ده بيسمح بتكرار نفس طلب قراءة الملف وإكمال الخطوات المتتالية حتى لو ChatGPT أعاد استخدام قائمة الرسائل الظاهرة.
-- اتحسّن التقاط ردود DeepSeek. وضع Auto بيختار التبويب المربوط النشط وبيستخدم المحوّل العام مع المواقع المتوافقة.
-- فحص الفولدرات والبحث في الملفات بيتم في الخلفية. Studio بيعرض مراحل الفحص والقراءة وانتظار الموديل، وبيبعت سياق أصغر لـQwen المحلي.
+- باك إند مقسم إلى وحدات ووكلاء متكاملون محصّنون ضد SSRF: فصل `chat_store.py` و`chat_targets.py` و`agent_loop.py` و`bridge_diagnostics.py` و`bridge_transports.py`؛ مع تركيب أدوات البحث على الويب (`web_fetch` و`browser_open`) مع وكلاء مساحة العمل والكمبيوتر والمهارات وMCP داخل جلسات Playwright معزولة وحماية تثبيت IP ضد DNS rebinding.
+- تقسيم حزمة واجهة Vite وتحديث ذكي واعٍ بحالة التبويب: تحميل كسول للشاشات، توحيد `Modal` و`useEscapeLayer` بترتيب LIFO، فصل خطافات الواجهة والدردشة (`components/layout/` و`components/chat/`)، وتقليص الحزمة الرئيسية لما دون `100 kB`.
+- تشخيصات جسر الويب وتغطية CI كاملة: إضافة `error_selectors` للمحولات ووسوم `[diag: ...]` معقّمة، واختبارات Streamable HTTP لـ MCP، واختبارات واجهة (`Vitest`) واختبارات إضافة المتصفح (`node:test`) وتشغيل فحوصات Playwright Chromium في CI بدون أي تخطٍ.
 
 لو حمّلت الإضافة من فولدر، اعمل إعادة تحميل لـSmartCore Companion من صفحة الإضافات بعد تحديث ملفاتها، وبعدها حدّث تبويب الشات المربوط.
 
@@ -263,7 +263,8 @@ python scripts/check_config.py config.yaml --env-file .env --check-env
 ├── app/                  # Studio web UI (React + TypeScript + Vite, Arabic RTL / English LTR)
 │   └── src/
 │       ├── components/   # Dashboard, Chat, Key Vault, Browser, Computer Use, Media, …
-│       │   ├── chat/     # Messages, history, approvals, model routing and commands
+│       │   ├── chat/     # Session hook, messages, history, approvals, routing and commands
+│       │   ├── layout/   # Controller hook, sidebar navigation and command palette
 │       │   └── mcp/      # Server editor, launch preview and tool controls
 │       ├── api.ts        # HTTP API client for the Studio backend
 │       └── i18n.ts       # Arabic/English strings
@@ -291,10 +292,16 @@ python scripts/check_config.py config.yaml --env-file .env --check-env
 │   ├── computer_desktop.py   # Screenshots, mouse and keyboard
 │   ├── computer_paths.py     # OS path checks
 │   ├── computer_system.py    # System info, processes and directory listings
+│   ├── chat_engine.py    # Multi-provider chat streaming orchestrator
+│   ├── chat_store.py     # SQLite conversation history and metadata persistence
+│   ├── chat_targets.py   # Model target resolution and catalog discovery
+│   ├── agent_loop.py     # Shared composable agent loop and browser research step
 │   ├── web_bridge.py         # Extension and Playwright chat sessions
 │   ├── bridge_adapters.py    # Website selectors and sign-in detection
 │   ├── bridge_config.py      # Pairing and bridge settings
+│   ├── bridge_diagnostics.py # Bounded diagnostic sanitization and formatting
 │   ├── bridge_prompt.py      # Conversation context and screenshots
+│   ├── bridge_transports.py  # WebSocket extension, Playwright and webhook transports
 │   ├── media_studio.py   # Image/Video Studio (BYOK)
 │   ├── presets.py        # Routing presets (default / free-tier / coding)
 │   ├── check_config.py   # Config validation
@@ -315,7 +322,9 @@ python scripts/check_config.py config.yaml --env-file .env --check-env
 python -m pip install -r requirements-dev.txt
 python -m unittest discover -s tests -v
 python scripts/check_config.py config.yaml --check-versions
-cd app && npm run build
+cd app && npm test && npm run build
+cd .. && node --test tests/test_extension_js.mjs
+python tests/check_chat_ui.py
 ```
 
 ## ملاحظات أمان
