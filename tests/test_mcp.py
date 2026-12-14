@@ -3,11 +3,13 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 from typing import Any
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -27,6 +29,8 @@ from mcp_client import (  # noqa: E402
 TEST_SERVER = ROOT / "tests" / "fixtures" / "mcp_test_server.py"
 HAS_MCP = importlib.util.find_spec("mcp") is not None
 HAS_FASTAPI = importlib.util.find_spec("fastapi") is not None
+HAS_HTTPX = importlib.util.find_spec("httpx") is not None
+HAS_UVICORN = importlib.util.find_spec("uvicorn") is not None
 
 
 def _stdio_config() -> dict[str, Any]:
@@ -228,12 +232,108 @@ class McpLiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[-1]["content"], "could not")
 
 
+@unittest.skipUnless(HAS_MCP and HAS_UVICORN, "mcp and uvicorn are required for Streamable HTTP tests")
+class McpStreamableHttpTests(unittest.IsolatedAsyncioTestCase):
+    _PROXY_ENV_KEYS = frozenset({"http_proxy", "https_proxy", "all_proxy", "no_proxy"})
+
+    async def test_streamable_http_auth_tools_timeout_and_delete_teardown(self) -> None:
+        fixtures_dir = str(TEST_SERVER.parent)
+        if fixtures_dir not in sys.path:
+            sys.path.insert(0, fixtures_dir)
+        from mcp_test_server import run_streamable_http_server  # noqa: E402
+
+        cleaned_env = {k: v for k, v in os.environ.items() if k.lower() not in self._PROXY_ENV_KEYS}
+        with mock.patch.dict(os.environ, cleaned_env, clear=True):
+            with tempfile.TemporaryDirectory() as tmp:
+                manager = McpManager(
+                    Path(tmp),
+                    env_provider=lambda: {"TEST_MCP_HTTP_TOKEN": "secret-http-token"},
+                )
+                async with run_streamable_http_server(
+                    expected_value="Bearer secret-http-token",
+                ) as (url, spy):
+                    try:
+                        manager.store.save(
+                            "bad_auth",
+                            {
+                                "type": "http",
+                                "url": url,
+                                "headers": {"Authorization": "Bearer wrong-token"},
+                            },
+                            trust=True,
+                        )
+                        with self.assertRaises(McpError):
+                            await manager.connect("bad_auth")
+                        self.assertTrue(any(req["status"] == 401 and not req["authorized"] for req in spy.requests))
+
+                        manager.store.save(
+                            "missing_env",
+                            {
+                                "type": "http",
+                                "url": url,
+                                "headers": {"Authorization": "Bearer ${MISSING_MCP_HTTP_SECRET_999}"},
+                            },
+                            trust=True,
+                        )
+                        with self.assertRaises(McpError) as missing_ctx:
+                            await manager.connect("missing_env")
+                        self.assertIn("MISSING_MCP_HTTP_SECRET_999", str(missing_ctx.exception))
+
+                        manager.store.save(
+                            "remote",
+                            {
+                                "type": "http",
+                                "url": url,
+                                "headers": {"Authorization": "Bearer ${TEST_MCP_HTTP_TOKEN}"},
+                                "timeout": 1.0,
+                            },
+                            trust=True,
+                        )
+                        conn = await manager.connect("remote")
+                        self.assertEqual(conn.cfg["type"], "http")
+                        self.assertEqual(conn.status, "connected")
+
+                        tools, notes = await manager.tools_for(["remote"])
+                        self.assertEqual(notes, [])
+                        tool_names = {tool.name for tool in tools}
+                        self.assertTrue({"add", "echo", "slow", "write_note", "boom"}.issubset(tool_names))
+
+                        added = await manager.call_tool("remote", "add", {"a": 19, "b": 23})
+                        self.assertEqual(added["text"], "42")
+                        self.assertFalse(added["is_error"])
+
+                        echoed = await manager.call_tool("remote", "echo", {"text": "streamable-ok"})
+                        self.assertEqual(echoed["text"], "streamable-ok")
+                        self.assertFalse(echoed["is_error"])
+
+                        with self.assertRaises(McpError):
+                            await manager.call_tool("remote", "slow", {"seconds": 5.0})
+
+                        await manager.disconnect("remote")
+                        self.assertEqual(manager.server_status("remote")["status"], "idle")
+
+                        authorized_reqs = [req for req in spy.requests if req["authorized"]]
+                        self.assertTrue(authorized_reqs)
+                        self.assertTrue(
+                            all(
+                                req["headers"].get("authorization") == "Bearer secret-http-token"
+                                for req in authorized_reqs
+                            )
+                        )
+                        delete_reqs = [req for req in authorized_reqs if req["method"] == "DELETE"]
+                        self.assertEqual(len(delete_reqs), 1, spy.requests)
+                        self.assertTrue(delete_reqs[0]["headers"].get("mcp-session-id"))
+                        self.assertIn(delete_reqs[0]["status"], (200, 202, 204))
+                    finally:
+                        await manager.shutdown()
+
+
 class _Gateway:
     def status(self) -> dict[str, Any]:
         return {"status": "stopped", "host": "127.0.0.1", "port": 4000}
 
 
-@unittest.skipUnless(HAS_MCP and HAS_FASTAPI, "mcp/FastAPI are not installed")
+@unittest.skipUnless(HAS_MCP and HAS_FASTAPI and HAS_HTTPX, "mcp/FastAPI/httpx are not installed")
 class McpApiTests(unittest.TestCase):
     def _app(self, tmp: Path, replies: list[str], seen: list[list[dict[str, Any]]]) -> tuple[Any, Any]:
         from fastapi import FastAPI

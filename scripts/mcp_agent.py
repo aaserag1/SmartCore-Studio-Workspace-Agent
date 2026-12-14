@@ -14,8 +14,19 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Callable
 
+from agent_loop import (
+    AgentTurnState,
+    describe_browser_tools_prompt,
+    emit_mcp_notes,
+    final_step_nudge,
+    invoke_llm_step,
+    run_browser_research_step,
+    run_mcp_step,
+    run_skill_step,
+)
 from agent_protocol import TOOL_JSON_FORMAT_RULE, ChatInputMessage, describe_tools, parse_tool_json
 from mcp_client import McpError, McpManager, McpTool, describe_exception
+from skills import SkillRegistry, skills_catalog_prompt
 
 MAX_PROMPT_TOOLS = 40
 MAX_DESC_CHARS = 300
@@ -197,98 +208,125 @@ async def run_mcp_chat_turn(
     allow_mutations: bool,
     llm_runner: Callable[[list[ChatInputMessage]], AsyncIterator[dict[str, Any]]],
     max_steps: int = 8,
+    skill_registry: SkillRegistry | None = None,
+    browser_manager: Any = None,
+    use_browser: bool = False,
+    compact: bool = False,
 ) -> AsyncIterator[dict[str, Any]]:
     """Plain chat with MCP tools: bounded tool loop, pausing for approval when needed."""
     user_latest = history[-1]["content"] if history else ""
+    browser_tools, browser_prompt = describe_browser_tools_prompt(browser_manager, use_browser=use_browser)
+    skill_catalog = skill_registry.catalog() if skill_registry else []
+    skill_tools: tuple[str, ...] = ("use_skill",) if skill_catalog else ()
+    extra_tools_desc = f"\n{browser_prompt}" if browser_prompt else ""
+    if skill_tools:
+        extra_tools_desc += "\n\nSkill loader:\n" + describe_tools(*skill_tools)
+
     system_prompt = (
         "You are SmartCore Assistant. You can use MCP tools connected by the user when they help "
         "answer the request; answer directly with `done` when no tool is needed.\n"
         f"To call a tool or give the final answer, {TOOL_JSON_FORMAT_RULE}\n"
         "Never invent tool results. Write the final answer in the user's language.\n\n"
-        "Final answer:\n" + describe_tools("done") + ctx.prompt()
+        "Final answer:\n" + describe_tools("done")
+        + extra_tools_desc
+        + skills_catalog_prompt(skill_catalog)
+        + ctx.prompt()
     )
     context_messages: list[ChatInputMessage] = [
         {"role": "system", "content": system_prompt},
-        *[dict(message) for message in history[:-1][-8:]],
+        *[
+            {"role": message["role"], "content": message["content"][-900:]} if compact else dict(message)
+            for message in history[:-1][-(2 if compact else 8):]
+        ],
         {"role": "user", "content": user_latest},
     ]
-    tool_trace: list[dict[str, Any]] = []
-    pending_actions: list[dict[str, Any]] = []
-    last_meta: dict[str, Any] = {"model_used": "", "provider": "mcp_agent", "key_label": "mcp", "is_fallback": False}
-    sent_meta = False
+    initial_count = len(context_messages)
+    if use_browser:
+        max_steps += 2
+    if compact:
+        max_steps = min(max_steps, 6)
 
-    def final(content: str) -> dict[str, Any]:
-        return {
-            "type": "done",
-            "content": content,
-            **last_meta,
-            "latency_ms": 0.0,
-            "total_tokens": 0,
-            "meta": {"mcp_servers": ctx.servers, "tool_trace": tool_trace, "pending_actions": pending_actions},
-        }
+    state = AgentTurnState(
+        default_provider="mcp_agent",
+        default_key_label="mcp",
+        extra_meta={"mcp_servers": list(ctx.servers)},
+    )
 
-    for note in ctx.notes:
-        entry = {"step": 0, "tool": "mcp", "summary": note}
-        tool_trace.append(entry)
-        yield {"type": "tool_log", **entry}
+    for ev in emit_mcp_notes(ctx, state):
+        yield ev
 
     for step in range(1, max_steps + 1):
-        if step == max_steps and tool_trace:
-            context_messages.append(
-                {"role": "user", "content": "Final step reached: do NOT call another tool. Return `done` with your answer now."}
-            )
-        step_reply = ""
-        step_error = ""
-        async for ev in llm_runner(context_messages):
-            if ev["type"] == "meta":
-                last_meta = {
-                    "model_used": str(ev.get("model_used") or ""),
-                    "provider": str(ev.get("provider") or "mcp_agent"),
-                    "key_label": str(ev.get("key_label") or "mcp"),
-                    "is_fallback": bool(ev.get("is_fallback", False)),
-                }
-                if not sent_meta:
-                    sent_meta = True
-                    yield {"type": "meta", **last_meta}
-            elif ev["type"] == "done":
-                step_reply = str(ev.get("content") or "")
-            elif ev["type"] == "error":
-                step_error = str(ev.get("message") or "Model error.")
-        if step_error:
-            yield {"type": "error", "message": step_error}
+        final_step_nudge(
+            context_messages,
+            step=step,
+            max_steps=max_steps,
+            state=state,
+            allow_mutations=False,
+        )
+        async for ev in invoke_llm_step(
+            llm_runner, context_messages, state, compact=compact, initial_count=initial_count,
+        ):
+            yield ev
+        if state.step_error:
+            yield {"type": "error", "message": state.step_error}
             return
 
-        decision = parse_tool_json(step_reply, allowed=("mcp", "done"))
-        if decision.get("tool") == "mcp" and step < max_steps:
-            outcome = await run_mcp_decision(
-                ctx, decision, conversation_id=conversation_id, allow_mutations=allow_mutations
+        step_reply = state.step_reply
+        decision = parse_tool_json(step_reply, allowed=(*browser_tools, *skill_tools, "mcp", "done"))
+        tool = str(decision.get("tool", "done")).strip().lower()
+
+        if tool == "mcp" and step < max_steps:
+            events, should_return = await run_mcp_step(
+                mcp=ctx,
+                decision=decision,
+                conversation_id=conversation_id,
+                allow_mutations=allow_mutations,
+                workspace_root=None,
+                step=step,
+                step_reply=step_reply,
+                context_messages=context_messages,
+                state=state,
             )
-            entry = {"step": step, "tool": "mcp", "summary": outcome.summary}
-            tool_trace.append(entry)
-            yield {"type": "tool_log", **entry}
-            if outcome.kind == "pending" and outcome.action is not None:
-                pending_actions.append(outcome.action)
-                yield {"type": "pending_action", "action": outcome.action}
-                reason = str(outcome.action.get("reason") or "")
-                args = outcome.action["args"]
-                answer = (f"{reason}\n\n" if reason else "") + (
-                    f"Proposed MCP tool `{args['server']} › {args['name']}`. "
-                    "Review the arguments below and click **Approve** to run it."
-                )
-                yield {"type": "delta", "content": answer}
-                yield final(answer)
+            for ev in events:
+                yield ev
+            if should_return:
                 return
-            context_messages.append({"role": "assistant", "content": step_reply})
-            context_messages.append(mcp_observation_message(outcome, decision))
+            continue
+
+        if tool == "use_skill" and skill_catalog and step < max_steps:
+            for ev in run_skill_step(
+                skill_registry=skill_registry,
+                decision=decision,
+                workspace_root=None,
+                step=step,
+                step_reply=step_reply,
+                context_messages=context_messages,
+                state=state,
+            ):
+                yield ev
+            continue
+
+        if use_browser and tool in browser_tools and step < max_steps:
+            for ev in await run_browser_research_step(
+                tool=tool,
+                decision=decision,
+                browser_manager=browser_manager,
+                step=step,
+                step_reply=step_reply,
+                context_messages=context_messages,
+                state=state,
+                compact=compact,
+            ):
+                yield ev
             continue
 
         answer = str(decision.get("answer") or step_reply).strip()
-        if decision.get("tool") == "mcp":
-            answer = f"Stopped after {len(tool_trace)} MCP tool step(s) without a final answer."
+        if tool in ("mcp", *browser_tools, *skill_tools):
+            answer = f"Stopped after {len(state.tool_trace)} MCP tool step(s) without a final answer."
         yield {"type": "delta", "content": answer}
-        yield final(answer)
+        yield state.done_event(answer)
         return
 
-    answer = f"Completed {len(tool_trace)} MCP tool step(s)."
+    answer = f"Completed {len(state.tool_trace)} MCP tool step(s)."
     yield {"type": "delta", "content": answer}
-    yield final(answer)
+    yield state.done_event(answer)

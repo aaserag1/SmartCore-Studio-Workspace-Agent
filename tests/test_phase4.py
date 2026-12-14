@@ -243,8 +243,8 @@ class WorkspaceSandboxUnitTests(unittest.TestCase):
 
 class StudioApiWorkspaceAndExtensionZipTests(unittest.TestCase):
     def setUp(self) -> None:
-        if importlib.util.find_spec("fastapi") is None:
-            self.skipTest("FastAPI is not installed in the validation-only environment")
+        if importlib.util.find_spec("fastapi") is None or importlib.util.find_spec("httpx") is None:
+            self.skipTest("FastAPI and httpx are not installed in the validation-only environment")
 
     def test_workspace_endpoints_tool_loop_approval_and_extension_zip(self) -> None:
         from fastapi.testclient import TestClient

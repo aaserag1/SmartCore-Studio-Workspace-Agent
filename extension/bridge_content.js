@@ -165,9 +165,45 @@
     return extractCodeOnlyReply(el.shadowRoot, shadowText) ?? cleanResponseText(shadowText);
   }
 
+  const DEFAULT_ERROR_SELECTORS = ["[role='alert']", "[data-testid*='error' i]"];
+
+  function isElementEnabled(el) {
+    return Boolean(el && !el.disabled && !el.closest?.("[aria-disabled='true']"));
+  }
+
+  function getErrorSelectors(adapter) {
+    return Array.isArray(adapter?.error_selectors) && adapter.error_selectors.length
+      ? adapter.error_selectors
+      : DEFAULT_ERROR_SELECTORS;
+  }
+
+  function probeSelectors(selectors) {
+    const list = Array.isArray(selectors) ? selectors : [];
+    const seen = new Set();
+    let visible = 0;
+    let enabled = 0;
+    let matched = 0;
+    for (const sel of list) {
+      if (typeof sel !== "string" || !sel.trim()) continue;
+      try {
+        const hits = deepQuerySelectorAll(sel);
+        if (hits.length > 0) matched += 1;
+        for (const el of hits) {
+          if (seen.has(el)) continue;
+          seen.add(el);
+          if (isVisible(el)) {
+            visible += 1;
+            if (isElementEnabled(el)) enabled += 1;
+          }
+        }
+      } catch {}
+    }
+    return { total: seen.size, visible, enabled, matched };
+  }
+
   function readResponseEntries(selector) {
     try {
-      return deepQuerySelectorAll(selector).slice(-24).filter(isVisible)
+      return deepQuerySelectorAll(selector).filter(isVisible).slice(-24)
         .map((el) => ({ el, text: extractResponseText(el) }));
     } catch {
       return [];
@@ -176,10 +212,9 @@
 
   function enabledSendButton(selectors, input) {
     const form = input.closest("form");
-    const enabled = (el) => !el.disabled && !el.closest("[aria-disabled='true']");
     for (const scope of form ? [form, document] : [document]) {
       for (const sel of selectors || []) {
-        const match = deepQuerySelectorAll(sel, scope).find(el => isVisible(el) && enabled(el));
+        const match = deepQuerySelectorAll(sel, scope).find(el => isVisible(el) && isElementEnabled(el));
         if (match) return match;
       }
     }
@@ -334,10 +369,29 @@
   }
   let activePrompt;
 
+  function bridgeError(reason, message) {
+    const err = new Error(message);
+    err.rejectReason = reason;
+    return err;
+  }
+
+  function formatDiagnosticSummary(diag) {
+    const p = diag.probes || {};
+    return (
+      `[diag: stage=${diag.stage} adapter=${diag.adapter_id} reason=${diag.reject_reason}` +
+      ` submit=${diag.submit_mode} gen=${diag.saw_generating ? 1 : 0}` +
+      ` reply=${diag.saw_reply_node ? 1 : 0} confirmed=${diag.confirmed_submission ? 1 : 0}` +
+      ` in=${p.input?.visible ?? 0}/${p.input?.total ?? 0}` +
+      ` send=${p.send?.enabled ?? 0}/${p.send?.total ?? 0}` +
+      ` resp=${p.response?.visible ?? 0}/${p.response?.total ?? 0}` +
+      ` err=${p.error?.visible ?? 0} ${diag.elapsed_ms}ms]`
+    );
+  }
+
   async function attachImage(attachment, adapter, inputEl, signal) {
     if (attachment.mime_type !== "image/png" || typeof attachment.base64 !== "string" ||
         !attachment.base64 || attachment.base64.length > 11184812) {
-      throw new Error("Invalid bridge image attachment.");
+      throw bridgeError("attachment_invalid", "Invalid bridge image attachment.");
     }
     let fileInput = getImageFileInput(adapter, inputEl);
     if (!fileInput) {
@@ -353,7 +407,10 @@
     }
     if (signal.aborted) return;
     if (!fileInput) {
-      throw new Error("This chat tab has no usable image upload input. Configure the adapter's attachment selectors, or select a vision API model.");
+      throw bridgeError(
+        "attachment_input_not_found",
+        "This chat tab has no usable image upload input. Configure the adapter's attachment selectors, or select a vision API model.",
+      );
     }
     const raw = atob(attachment.base64);
     const bytes = Uint8Array.from(raw, (char) => char.charCodeAt(0));
@@ -373,19 +430,29 @@
       if (queryFirstVisible(readySelectors)) return;
       await wait(150);
     }
-    if (!signal.aborted) throw new Error("The chat page did not confirm the image attachment.");
+    if (!signal.aborted) {
+      throw bridgeError("attachment_not_confirmed", "The chat page did not confirm the image attachment.");
+    }
   }
 
   async function runBridgePrompt({ request_id, adapter, prompt, attachment, timeout_ms, tab_url }, signal) {
     const send = (payload) => {
       if (!signal.aborted) void chrome.runtime.sendMessage({ request_id, ...payload }).catch(() => {});
     };
+    const promptStartedAt = Date.now();
+    const inputSelectors = adapter?.input_selectors || ["textarea", "[contenteditable='true']"];
+    const errorSelectors = getErrorSelectors(adapter);
+    let stage = "preflight";
+    let submitMode = "none";
+    let sawGenerating = false;
+    let sawReplyNode = false; // a new (possibly still empty) reply container appeared
+    let confirmedSubmission = false;
     let inputEl;
     let submitted = false;
     let draftWritten = false;
     try {
       if (tab_url && window.location.origin !== new URL(tab_url).origin) {
-        throw new Error("The browser tab changed sites before the prompt could be sent.");
+        throw bridgeError("origin_mismatch", "The browser tab changed sites before the prompt could be sent.");
       }
       const initialGate = detectHumanGate();
       if (initialGate) {
@@ -393,29 +460,39 @@
         return;
       }
       const isGenerating = () => Boolean(queryFirstVisible(adapter?.stop_selectors || []));
-      if (isGenerating()) throw new Error("This tab is already generating a reply. Wait for it to finish.");
+      if (isGenerating()) {
+        sawGenerating = true;
+        throw bridgeError("already_generating", "This tab is already generating a reply. Wait for it to finish.");
+      }
 
-      inputEl = queryFirstVisible(adapter?.input_selectors || ["textarea", "[contenteditable='true']"]);
-      if (!inputEl) throw new Error("Could not locate a visible chat prompt input on this tab.");
-      if (readPromptInput(inputEl)) throw new Error("This browser tab has an unsent draft. Send it or clear it before using the bridge.");
+      inputEl = queryFirstVisible(inputSelectors);
+      if (!inputEl) {
+        throw bridgeError("input_not_found", "Could not locate a visible chat prompt input on this tab.");
+      }
+      if (readPromptInput(inputEl)) {
+        throw bridgeError("unsent_draft", "This browser tab has an unsent draft. Send it or clear it before using the bridge.");
+      }
 
       if (attachment) {
+        stage = "attach";
         send({ type: "prompt_progress" });
         await attachImage(attachment, adapter, inputEl, signal);
       }
       if (signal.aborted) return;
       // Attaching a file may replace the composer node.
       if (!inputEl.isConnected) {
-        inputEl = queryFirstVisible(adapter?.input_selectors || ["textarea", "[contenteditable='true']"]);
+        inputEl = queryFirstVisible(inputSelectors);
       }
       if (!inputEl || readPromptInput(inputEl) || isGenerating()) {
-        throw new Error("The chat input changed while preparing the request.");
+        if (isGenerating()) sawGenerating = true;
+        throw bridgeError("input_changed", "The chat input changed while preparing the request.");
       }
 
+      stage = "compose";
       const selectors = adapter?.response_selectors || [];
       const chatGPTReply = adapter?.id === "chatgpt" ? watchChatGPTReply(prompt) : null;
       const expectsTool = prompt.includes("ALWAYS reply with exactly ONE valid JSON object");
-      const errorsBefore = visibleErrors(adapter?.error_selectors);
+      const errorsBefore = visibleErrors(errorSelectors);
       const baseline = selectors.map((selector) => {
         const entries = readResponseEntries(selector);
         return { texts: entries.map((entry) => entry.text).filter(Boolean), nodes: new Set(entries.map((entry) => entry.el)) };
@@ -437,23 +514,25 @@
         return;
       }
       if (!inputEl.isConnected || isGenerating() || !matchesDraft(inputEl, prompt)) {
-        throw new Error("The chat input changed before submission.");
+        if (isGenerating()) sawGenerating = true;
+        throw bridgeError("input_changed_before_submit", "The chat input changed before submission.");
       }
+      stage = "submit";
       if (sendBtn && sendBtn.isConnected && !sendBtn.disabled && sendBtn.getAttribute("aria-disabled") !== "true") {
+        submitMode = "button";
         submitted = true;
         sendBtn.click();
       } else if (!attachment && adapter?.submit_on_enter !== false) {
+        submitMode = "enter";
         submitted = true;
         triggerEnter(inputEl);
       } else {
-        throw new Error("Could not find an enabled Send button for this request.");
+        throw bridgeError("send_button_unavailable", "Could not find an enabled Send button for this request.");
       }
       send({ type: "prompt_progress" });
 
+      stage = "await_reply";
       let emitted = "";
-      let sawGenerating = false;
-      let sawReplyNode = false; // a new (possibly still empty) reply container appeared
-      let confirmedSubmission = false;
       const startedAt = Date.now();
       let lastChangeAt = startedAt;
       let lastGeneratingAt = 0;
@@ -491,28 +570,34 @@
         const currentTurn = chatGPTReply?.();
         if (currentTurn?.text) sawReplyNode = true;
         let latest = currentTurn?.text || "";
-        for (let i = 0; currentTurn == null && i < selectors.length; i++) {
-          const entries = readResponseEntries(selectors[i]);
-          if (!sawReplyNode && entries.some((entry) => !baseline[i].nodes.has(entry.el))) sawReplyNode = true;
-          const appended = entries.some(entry => entry.text && !baseline[i].nodes.has(entry.el));
-          latest = freshReply(entries, baseline[i], confirmedSubmission || appended, prompt);
-          if (latest) break;
+        const usingChatGPTTurn = Boolean(latest);
+        if (!usingChatGPTTurn) {
+          // If watchChatGPTReply returns { text: "", pending: true } without matching
+          // :user or rendering text, fall through to adapter.response_selectors.
+          for (let i = 0; i < selectors.length; i++) {
+            const entries = readResponseEntries(selectors[i]);
+            if (!sawReplyNode && entries.some((entry) => !baseline[i].nodes.has(entry.el))) sawReplyNode = true;
+            const appended = entries.some(entry => entry.text && !baseline[i].nodes.has(entry.el));
+            latest = freshReply(entries, baseline[i], confirmedSubmission || appended, prompt);
+            if (latest) break;
+          }
         }
         // A lazy code block can show only its language label for several seconds.
-        if (expectsTool && currentTurn?.pending) latest = "";
+        if (expectsTool && usingChatGPTTurn && currentTurn?.pending) latest = "";
         if (expectsTool && (/^json$/i.test(latest) ||
             (/^\{/.test(latest) && !looksLikeCompleteJson(latest)))) {
           latest = "";
         }
-        if (!emitted && [...visibleErrors(adapter?.error_selectors)].some(text => !errorsBefore.has(text))) {
-          throw new Error("The chat website showed an error after submission. Check the message on that tab and retry once resolved.");
+        if (!emitted && [...visibleErrors(errorSelectors)].some(text => !errorsBefore.has(text))) {
+          throw bridgeError("site_error", "The chat website showed an error after submission. Check the message on that tab and retry once resolved.");
         }
         if (!latest && !confirmedSubmission && !sawReplyNode && now - startedAt >= 6500) {
-          throw new Error("The website did not confirm Send. Check the draft and Send button in that tab.");
+          throw bridgeError("submission_unconfirmed", "The website did not confirm Send. Check the draft and Send button in that tab.");
         }
 
         if (latest && latest !== emitted) {
           lastChangeAt = now;
+          stage = "streaming";
           if (latest.startsWith(emitted)) {
             send({ type: "prompt_delta", content: latest.slice(emitted.length) });
           } else {
@@ -524,7 +609,7 @@
 
         if (emitted) {
           const textStableFor = now - lastChangeAt;
-          if (currentTurn?.pending) continue;
+          if (usingChatGPTTurn && currentTurn?.pending) continue;
           if (!generating) {
             // Text unchanged and stop button gone: the normal completion path.
             const quietFor = now - Math.max(lastChangeAt, lastGeneratingAt);
@@ -540,7 +625,7 @@
             return;
           }
         } else if (!generating && now - startedAt >= (sawGenerating || sawReplyNode ? 90000 : 45000)) {
-          throw new Error("No new reply appeared in this browser tab. Check the selected adapter and try again.");
+          throw bridgeError("no_reply", "No new reply appeared in this browser tab. Check the selected adapter and try again.");
         }
       }
       if (signal.aborted) return;
@@ -548,9 +633,33 @@
         send({ type: "prompt_done", content: emitted });
         return;
       }
-      throw new Error("The browser did not finish its reply before timeout.");
+      throw bridgeError("timeout", "The browser did not finish its reply before timeout.");
     } catch (error) {
-      send({ type: "prompt_error", message: String(error?.message || error) });
+      const baseMessage = String(error?.message || error || "Bridge prompt failed.");
+      const diagnostics = {
+        stage,
+        adapter_id: String(adapter?.id || "custom"),
+        url: String(window.location.href || "").split(/[?#]/)[0],
+        submit_mode: submitMode,
+        saw_generating: sawGenerating,
+        saw_reply_node: sawReplyNode,
+        confirmed_submission: confirmedSubmission,
+        elapsed_ms: Math.max(0, Date.now() - promptStartedAt),
+        reject_reason: String(error?.rejectReason || error?.name || "error"),
+        probes: {
+          input: probeSelectors(inputSelectors),
+          send: probeSelectors(adapter?.send_selectors || []),
+          response: probeSelectors(adapter?.response_selectors || []),
+          stop: probeSelectors(adapter?.stop_selectors || []),
+          error: probeSelectors(errorSelectors),
+        },
+      };
+      const summary = formatDiagnosticSummary(diagnostics);
+      send({
+        type: "prompt_error",
+        message: `${baseMessage} ${summary}`,
+        diagnostics,
+      });
     } finally {
       if (draftWritten && !submitted && inputEl?.isConnected && matchesDraft(inputEl, prompt)) {
         setNativeInputValue(inputEl, "");

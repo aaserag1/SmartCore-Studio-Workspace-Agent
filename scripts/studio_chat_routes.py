@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+import time
 from contextlib import aclosing
 from pathlib import Path
 from typing import Any, Callable
@@ -67,13 +68,12 @@ def create_chat_router(
                     status_code=400,
                     detail=f"/{skill.name} works on a project folder. Attach a folder first.",
                 )
-            update.update(use_computer=False, use_browser=False)
         elif skill.mode == "computer":
-            update.update(use_computer=True, use_browser=False)
+            update["use_computer"] = True
         elif skill.mode == "browser":
-            update.update(use_browser=True, use_computer=False)
+            update["use_browser"] = True
         elif skill.mode == "chat":
-            update.update(use_browser=False, use_computer=False, workspace_root=None)
+            update.update(use_browser=False, use_computer=False, workspace_root=None, mcp_servers=None)
         if skill.allow_mutations is False:
             update["allow_workspace_mutations"] = False
         return body.model_copy(update=update) if update else body
@@ -149,8 +149,8 @@ def create_chat_router(
             if resume_id in active_resumptions:
                 raise HTTPException(status_code=409, detail="This result is already being continued.")
             action = (
-                computer_manager.get_action(resume_id)
-                or workspace_manager.get_action(resume_id)
+                (computer_manager.get_action(resume_id) if computer_manager is not None else None)
+                or (workspace_manager.get_action(resume_id) if workspace_manager is not None else None)
                 or (mcp_manager.get_action(resume_id) if mcp_manager is not None else None)
             )
             if not action or action.get("conversation_id") != conv_id:
@@ -171,17 +171,17 @@ def create_chat_router(
                 raise HTTPException(status_code=409, detail="The action proposal has not been saved yet.")
 
             origin_meta = origin.get("meta") or {}
-            routing = origin_meta.get("agent_routing") or {}
+            saved_routing = origin_meta.get("agent_routing") or {}
             bridge_model = str(origin.get("model_used") or "")
             body = body.model_copy(update={
                 "model": bridge_model if bridge_model.startswith("bridge/") and origin["model_requested"] != FREE_MODEL else origin["model_requested"],
-                "preferred_provider": routing.get("preferred_provider", body.preferred_provider),
-                "preferred_key_index": routing.get("preferred_key_index", body.preferred_key_index),
-                "use_browser": False,
-                "use_computer": bool(origin_meta.get("computer_use")),
+                "preferred_provider": saved_routing.get("preferred_provider", body.preferred_provider),
+                "preferred_key_index": saved_routing.get("preferred_key_index", body.preferred_key_index),
+                "use_browser": bool(saved_routing.get("use_browser", False)),
+                "use_computer": bool(saved_routing.get("use_computer", origin_meta.get("computer_use"))),
                 "workspace_root": origin_meta.get("workspace_root"),
-                "allow_workspace_mutations": routing.get("allow_workspace_mutations", body.allow_workspace_mutations),
-                "mcp_servers": routing.get("mcp_servers") or origin_meta.get("mcp_servers"),
+                "allow_workspace_mutations": saved_routing.get("allow_workspace_mutations", body.allow_workspace_mutations),
+                "mcp_servers": saved_routing.get("mcp_servers") or origin_meta.get("mcp_servers"),
             })
             original_task = model_text(original_message, body.workspace_root) if original_message else ""
             text = text or f"Continue after {action['tool']} ({action['status']})"
@@ -254,6 +254,9 @@ def create_chat_router(
         )
         master_key = env_map.get("LITELLM_MASTER_KEY", "").strip()
 
+        wants_browser = bool(body.use_browser or (not resume_id and text.startswith("/web ")))
+        wants_computer = bool(body.use_computer or (not resume_id and text.startswith("/pc ")))
+
         def saved_metadata(event: dict[str, Any]) -> dict[str, Any] | None:
             meta = dict(event["meta"]) if isinstance(event.get("meta"), dict) else {}
             if meta.get("pending_actions"):
@@ -262,6 +265,8 @@ def create_chat_router(
                     "preferred_key_index": body.preferred_key_index,
                     "allow_workspace_mutations": body.allow_workspace_mutations,
                     "mcp_servers": body.mcp_servers or [],
+                    "use_browser": wants_browser,
+                    "use_computer": wants_computer,
                 }
             if resume_id:
                 meta["resumed_action_id"] = resume_id
@@ -332,10 +337,93 @@ def create_chat_router(
                     yield {"type": "error", "message": str(exc)}
                 return
 
-            if not resume_id and (text.startswith("/web ") or body.use_browser):
-                query_text = text[5:].strip() if text.startswith("/web ") else (skill_prompt or text)
-                url_match = re.search(r"https?://\S+", query_text)
-                start_url = url_match.group(0) if url_match else None
+            ws_root = None
+            if body.workspace_root and body.workspace_root.strip():
+                try:
+                    ws_root = await asyncio.to_thread(validate_workspace_root, body.workspace_root)
+                except ValueError as exc:
+                    yield {"type": "error", "message": str(exc)}
+                    return
+
+            mcp_ctx = await prepare_mcp_context(mcp_manager, body.mcp_servers)
+            if mcp_ctx is not None and not mcp_ctx.active:
+                # Selected servers are all unavailable: say why, then answer without tools.
+                for note in mcp_ctx.notes:
+                    yield {"type": "tool_log", "step": 0, "tool": "mcp", "summary": note}
+                mcp_ctx = None
+
+            turn_history = list(history)
+            if not resume_id and turn_history:
+                if text.startswith("/web "):
+                    turn_history[-1] = {"role": "user", "content": text[5:].strip() or text}
+                elif text.startswith("/pc "):
+                    turn_history[-1] = {"role": "user", "content": text[4:].strip() or text}
+
+            compact_mode = body.model in (FREE_MODEL, LOCAL_MODEL)
+
+            if wants_computer:
+                if computer_manager is None:
+                    yield {"type": "error", "message": "Computer Use manager is unavailable."}
+                    return
+                async for event in run_computer_chat_turn(
+                    computer_manager=computer_manager,
+                    conversation_id=conv_id,
+                    history=turn_history,
+                    media_root=media_root,
+                    allow_mutations=bool(body.allow_workspace_mutations),
+                    workspace_manager=workspace_manager,
+                    workspace_root=ws_root,
+                    llm_runner=run_agent_model,
+                    skill_registry=skill_registry,
+                    mcp=mcp_ctx,
+                    browser_manager=browser_manager,
+                    use_browser=wants_browser,
+                    compact=compact_mode,
+                ):
+                    yield event
+                return
+
+            if ws_root is not None:
+                async for event in run_workspace_chat_turn(
+                    workspace_manager=workspace_manager,
+                    workspace_root=ws_root,
+                    conversation_id=conv_id,
+                    history=turn_history,
+                    allow_mutations=bool(body.allow_workspace_mutations),
+                    llm_runner=run_agent_model,
+                    skill_registry=skill_registry,
+                    mcp=mcp_ctx,
+                    compact=compact_mode,
+                    browser_manager=browser_manager,
+                    use_browser=wants_browser,
+                ):
+                    yield event
+                return
+
+            if mcp_ctx is not None:
+                async for event in run_mcp_chat_turn(
+                    ctx=mcp_ctx,
+                    conversation_id=conv_id,
+                    history=turn_history,
+                    allow_mutations=bool(body.allow_workspace_mutations),
+                    llm_runner=run_agent_model,
+                    skill_registry=skill_registry,
+                    browser_manager=browser_manager,
+                    use_browser=wants_browser,
+                    compact=compact_mode,
+                ):
+                    yield event
+                return
+
+            if wants_browser:
+                if browser_manager is None:
+                    yield {"type": "error", "message": "Browser manager is unavailable."}
+                    return
+                started = time.perf_counter()
+                query_text = turn_history[-1]["content"] if turn_history else ""
+                url_source = skill_args if skill else query_text
+                url_match = re.search(r"https?://\S+", url_source)
+                start_url = url_match.group(0).rstrip(".,);]") if url_match else None
                 try:
                     res = await run_ai_browser_task(
                         browser=browser_manager,
@@ -347,95 +435,36 @@ def create_chat_router(
                         headless=True,
                         gateway_url=gateway_base,
                         master_key=master_key,
+                        llm_runner=run_agent_model,
+                        restrict_agent_urls=True,
                     )
                     last_snap = res["state"].get("screenshot_url", "")
                     snap_md = f"\n\n![Browser Screenshot]({last_snap})" if last_snap else ""
                     reply_text = f"{res['answer']}{snap_md}"
+                    res_meta = res.get("meta") or {}
+                    model_used = str(res_meta.get("model_used") or agent_model or body.model)
+                    key_label = str(res["state"].get("engine") or res_meta.get("key_label") or "browser")
+                    is_fallback = bool(res_meta.get("is_fallback", False))
                     yield {
                         "type": "meta",
-                        "model_used": body.model,
+                        "model_used": model_used,
                         "provider": "playwright",
-                        "key_label": res["state"].get("engine", "browser"),
-                        "is_fallback": False,
+                        "key_label": key_label,
+                        "is_fallback": is_fallback,
                     }
                     yield {"type": "delta", "content": reply_text}
                     yield {
                         "type": "done",
                         "content": reply_text,
-                        "model_used": body.model,
+                        "model_used": model_used,
                         "provider": "playwright",
-                        "key_label": res["state"].get("engine", "browser"),
-                        "is_fallback": False,
-                        "latency_ms": 0.0,
+                        "key_label": key_label,
+                        "is_fallback": is_fallback,
+                        "latency_ms": max((time.perf_counter() - started) * 1000, 0.001),
                         "total_tokens": 0,
                     }
                 except Exception as exc:
                     yield {"type": "error", "message": str(exc)}
-                return
-
-            mcp_ctx = await prepare_mcp_context(mcp_manager, body.mcp_servers)
-            if mcp_ctx is not None and not mcp_ctx.active:
-                # Selected servers are all unavailable: say why, then answer without tools.
-                for note in mcp_ctx.notes:
-                    yield {"type": "tool_log", "step": 0, "tool": "mcp", "summary": note}
-                mcp_ctx = None
-
-            if body.use_computer or (not resume_id and text.startswith("/pc ")):
-                ws_root = None
-                if body.workspace_root and body.workspace_root.strip():
-                    try:
-                        ws_root = validate_workspace_root(body.workspace_root)
-                    except ValueError as exc:
-                        yield {"type": "error", "message": str(exc)}
-                        return
-                pc_history = list(history)
-                if not resume_id and text.startswith("/pc "):
-                    pc_history[-1] = {"role": "user", "content": text[4:].strip() or text}
-                async for event in run_computer_chat_turn(
-                    computer_manager=computer_manager,
-                    conversation_id=conv_id,
-                    history=pc_history,
-                    media_root=media_root,
-                    allow_mutations=bool(body.allow_workspace_mutations),
-                    workspace_manager=workspace_manager,
-                    workspace_root=ws_root,
-                    llm_runner=run_agent_model,
-                    skill_registry=skill_registry,
-                    mcp=mcp_ctx,
-                ):
-                    yield event
-                return
-
-            if body.workspace_root and body.workspace_root.strip():
-                try:
-                    ws_root = await asyncio.to_thread(validate_workspace_root, body.workspace_root)
-                except ValueError as exc:
-                    yield {"type": "error", "message": str(exc)}
-                    return
-
-                async for event in run_workspace_chat_turn(
-                    workspace_manager=workspace_manager,
-                    workspace_root=ws_root,
-                    conversation_id=conv_id,
-                    history=history,
-                    allow_mutations=bool(body.allow_workspace_mutations),
-                    llm_runner=run_agent_model,
-                    skill_registry=skill_registry,
-                    mcp=mcp_ctx,
-                    compact=body.model in (FREE_MODEL, LOCAL_MODEL),
-                ):
-                    yield event
-                return
-
-            if mcp_ctx is not None:
-                async for event in run_mcp_chat_turn(
-                    ctx=mcp_ctx,
-                    conversation_id=conv_id,
-                    history=history,
-                    allow_mutations=bool(body.allow_workspace_mutations),
-                    llm_runner=run_agent_model,
-                ):
-                    yield event
                 return
 
             async for event in _route_chat_turn(
@@ -519,7 +548,7 @@ def create_chat_router(
     @router.post("/api/chats/{conv_id}/terminal-actions/{action_id}/approve")
     async def api_approve_terminal_action(conv_id: str, action_id: str) -> dict[str, Any]:
         manager = computer_manager if action_id.startswith("pc_") else workspace_manager
-        action = manager.get_action(action_id)
+        action = manager.get_action(action_id) if manager is not None else None
         if not action or action["conversation_id"] != conv_id:
             raise HTTPException(status_code=404, detail="Action not found in this conversation.")
         if action["tool"] not in ("run_command", "run_terminal"):

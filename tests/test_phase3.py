@@ -19,10 +19,12 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from agent_protocol import parse_tool_json  # noqa: E402
 from browser_agent import BrowserSessionManager, _parse_agent_json  # noqa: E402
 import studio_api  # noqa: E402
+from studio_models import BridgeAdapterBody  # noqa: E402
 from web_bridge import (  # noqa: E402
     BridgeConfigStore,
     DEFAULT_WEB_ADAPTERS,
     WebBridgeManager,
+    _sanitize_diagnostics,
     detect_human_gate,
     detect_site_adapter_id,
     format_messages_for_web_chat,
@@ -229,6 +231,24 @@ class WebBridgeUnitTests(unittest.TestCase):
             custom = store.save_adapter("custom", {"response_selectors": [".my-reply"]})
             self.assertEqual(custom["custom"]["response_selectors"], [".my-reply"])
 
+            for builtin_id in ("deepseek", "gemini", "chatgpt", "claude", "qwen", "huggingchat", "custom"):
+                self.assertTrue(DEFAULT_WEB_ADAPTERS[builtin_id].get("error_selectors"), builtin_id)
+
+            saved_err = store.save_adapter(
+                "err_aware",
+                {
+                    "name": "Error Aware UI",
+                    "url": "http://127.0.0.1:3001",
+                    "error_selectors": [" .toast-error ", "[role='alert']", ""],
+                },
+            )
+            self.assertEqual(saved_err["err_aware"]["error_selectors"], [".toast-error", "[role='alert']"])
+            reloaded = BridgeConfigStore(Path(tmp) / "bridge_config.json").get_adapters()
+            self.assertEqual(reloaded["err_aware"]["error_selectors"], [".toast-error", "[role='alert']"])
+            body = BridgeAdapterBody(id="err_aware", error_selectors=[".banner-err"])
+            self.assertEqual(body.error_selectors, [".banner-err"])
+            self.assertIsNone(BridgeAdapterBody(id="err_aware").error_selectors)
+
     def test_register_tabs_auto_corrects_stale_adapter_unless_manual(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -266,6 +286,148 @@ class WebBridgeUnitTests(unittest.TestCase):
             self.assertEqual(targets["ext:10"]["adapter_id"], "gemini")
             self.assertEqual(targets["ext:11"]["adapter_id"], "custom")
             self.assertEqual(mgr._resolve_target("bridge/auto")["id"], "ext:11")
+
+    def test_prompt_error_diagnostics_propagate_to_tab_and_events(self) -> None:
+        async def exercise(root: Path) -> None:
+            manager = WebBridgeManager(
+                browser_manager=BrowserSessionManager(media_dir=root, profile_dir=root / "profile"),
+                config_path=root / "bridge.json",
+                project_root=root,
+            )
+            sent: list[dict[str, object]] = []
+            diag_payload = {
+                "stage": "submit",
+                "adapter_id": "chatgpt",
+                "url": "https://chatgpt.com/",
+                "submit_mode": "none",
+                "saw_generating": False,
+                "saw_reply_node": False,
+                "confirmed_submission": False,
+                "elapsed_ms": 2310,
+                "reject_reason": "send_button_unavailable",
+                "probes": {
+                    "input": {"total": 1, "visible": 1, "enabled": 1, "matched": 1},
+                    "send": {"total": 2, "visible": 1, "enabled": 0, "matched": 1},
+                    "response": {"total": 0, "visible": 0, "enabled": 0, "matched": 0},
+                    "error": {"total": 0, "visible": 0, "enabled": 0, "matched": 0},
+                },
+            }
+
+            class Socket:
+                async def send_json(self, packet: dict[str, object]) -> None:
+                    sent.append(packet)
+                    if packet.get("type") == "prompt_request":
+                        manager.handle_ws_message(
+                            "c1",
+                            {
+                                "type": "prompt_error",
+                                "request_id": packet["request_id"],
+                                "message": "Could not find an enabled Send button.",
+                                "diagnostics": diag_payload,
+                            },
+                        )
+
+            await manager.register_connection("c1", Socket())
+            manager.handle_ws_message(
+                "c1",
+                {"type": "register_tabs", "tabs": [{"tab_id": "9", "url": "https://chatgpt.com"}]},
+            )
+            events: list[dict[str, object]] = []
+            async for ev in manager.stream_prompt(
+                requested_model="bridge/ext:9",
+                messages=[{"role": "user", "content": "hello"}],
+            ):
+                events.append(ev)
+
+            err_ev = events[-1]
+            self.assertEqual(err_ev["type"], "error")
+            self.assertIn("Could not find an enabled Send button.", str(err_ev["message"]))
+            self.assertIn("stage=submit", str(err_ev["message"]))
+            self.assertEqual(err_ev["diagnostics"], diag_payload)
+
+            target = manager.list_targets()[0]
+            self.assertEqual(target["status"], "error")
+            self.assertIn("stage=submit", target["last_error"])
+            self.assertIn("reason=send_button_unavailable", target["last_error"])
+            self.assertEqual(target["last_diagnostics"], diag_payload)
+
+            recent = manager.status()["recent_events"][0]
+            self.assertEqual(recent["type"], "bridge_error")
+            self.assertFalse(recent["ok"])
+            self.assertIn("stage=submit", recent["summary"])
+            self.assertEqual(recent["diagnostics"], diag_payload)
+
+        with tempfile.TemporaryDirectory() as folder:
+            asyncio.run(exercise(Path(folder)))
+
+    def test_sanitize_diagnostics_adversarial_inputs(self) -> None:
+        self.assertIsNone(_sanitize_diagnostics(None))
+        self.assertIsNone(_sanitize_diagnostics(["not", "a", "dict"]))
+        self.assertIsNone(_sanitize_diagnostics({}))
+        self.assertIsNone(_sanitize_diagnostics({"unknown": "ignored"}))
+
+        sanitized = _sanitize_diagnostics({
+            "stage": {"nested": "bad"},
+            "adapter_id": ["list-bad"],
+            "submit_mode": "button",
+            "reject_reason": "no_reply",
+            "url": "https://alice:topsecret@chatgpt.com/c/123?token=secret#frag",
+            "saw_generating": "not-a-bool",
+            "saw_reply_node": True,
+            "elapsed_ms": 10**5000,
+            "extra_top_key": "should-be-dropped",
+            "probes": {
+                "input": {
+                    "total": float("inf"),
+                    "visible": float("nan"),
+                    "enabled": True,
+                    "matched": 10**5000,
+                    "rogue_metric": 5,
+                },
+                "send": {
+                    "total": -4,
+                    "visible": 2,
+                    "enabled": False,
+                    "matched": "3",
+                },
+                "evil_group": {"total": 999},
+                123: {"total": 1},
+            },
+        })
+        self.assertIsNotNone(sanitized)
+        assert sanitized is not None
+        self.assertNotIn("stage", sanitized)
+        self.assertNotIn("adapter_id", sanitized)
+        self.assertNotIn("extra_top_key", sanitized)
+        self.assertNotIn("saw_generating", sanitized)
+        self.assertEqual(sanitized["submit_mode"], "button")
+        self.assertEqual(sanitized["reject_reason"], "no_reply")
+        self.assertTrue(sanitized["saw_reply_node"])
+        self.assertEqual(sanitized["url"], "https://chatgpt.com/c/123")
+        self.assertNotIn("alice", sanitized["url"])
+        self.assertNotIn("topsecret", sanitized["url"])
+        self.assertNotIn("token", sanitized["url"])
+        self.assertNotIn("frag", sanitized["url"])
+        self.assertEqual(sanitized["elapsed_ms"], 86_400_000)
+        self.assertEqual(set(sanitized["probes"].keys()), {"input", "send"})
+        self.assertEqual(sanitized["probes"]["input"], {"matched": 1_000_000})
+        self.assertEqual(sanitized["probes"]["send"], {"total": 0, "visible": 2, "matched": 3})
+
+        # Non-finite elapsed_ms and bool/huge-string/invalid URLs are dropped safely.
+        edge = _sanitize_diagnostics({
+            "url": "javascript:alert(1)",
+            "elapsed_ms": float("inf"),
+            "probes": {"response": {"total": float("-inf"), "visible": True, "matched": "1" + "0" * 5000}},
+        })
+        self.assertIsNone(edge)
+
+        about = _sanitize_diagnostics({"url": ["not-a-str"]})
+        self.assertIsNone(about)
+        self.assertIsNone(_sanitize_diagnostics({"url": "https://[::1/bad"}))
+        about_ok = _sanitize_diagnostics({"url": "about:blank?q=1#h", "elapsed_ms": float("nan")})
+        self.assertEqual(about_ok, {"url": "about:blank"})
+        # Verify sanitized payload always serializes cleanly with json.dumps.
+        self.assertTrue(json.dumps(sanitized))
 
 
 class PlaywrightPersistentWebChatTests(unittest.TestCase):
@@ -467,6 +629,127 @@ class PlaywrightPersistentWebChatTests(unittest.TestCase):
                         self.assertEqual(final["content"], "new reply")
                     else:
                         self.assertIn("website showed an error", final["message"])
+                        self.assertIn("[diag:", final["message"])
+                        diag = final["diagnostics"]
+                        self.assertEqual(diag["adapter_id"], name)
+                        self.assertEqual(diag["reject_reason"], "site_error")
+                        self.assertEqual(diag["stage"], "await_reply")
+                        self.assertEqual(diag["submit_mode"], "button")
+                        self.assertGreaterEqual(diag["probes"]["error"]["visible"], 1)
+            finally:
+                await browser.close(include_persistent=True)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(exercise(Path(tmp)))
+
+    def test_read_response_entries_filters_visible_before_trailing_slice(self) -> None:
+        if importlib.util.find_spec("playwright") is None:
+            self.skipTest("Playwright is not installed")
+
+        async def exercise(root: Path) -> None:
+            browser = BrowserSessionManager(media_dir=root, profile_dir=root / "profile")
+            try:
+                page = await browser._ensure_page(headless=True)
+                hidden_nodes = "".join(
+                    f'<p class="reply" style="display:none">hidden {i}</p>' for i in range(30)
+                )
+                await page.set_content(
+                    '<style>textarea { display:block; width:240px; height:40px; }</style>'
+                    f'<div id="answers"><p class="reply">prior visible</p>{hidden_nodes}</div>'
+                    '<form><textarea id="prompt"></textarea><button type="submit" id="send">Send</button></form>'
+                )
+                await page.evaluate("""() => {
+                    window.events = [];
+                    window.chrome = {runtime: {
+                        onMessage: {addListener(fn) {window.receive = fn;}},
+                        sendMessage(msg) {events.push(msg); return Promise.resolve();}
+                    }};
+                    document.querySelector("form").onsubmit = (ev) => {
+                        ev.preventDefault();
+                        document.getElementById("prompt").value = "";
+                        const visible = document.createElement("p");
+                        visible.className = "reply";
+                        visible.textContent = "Visible reply before hidden nodes";
+                        const firstHidden = document.querySelector("#answers p[style*='display:none']");
+                        document.getElementById("answers").insertBefore(visible, firstHidden);
+                    };
+                }""")
+                await page.add_script_tag(path=ROOT / "extension" / "bridge_content.js")
+                await page.evaluate("""() => receive({
+                    type: "bridge_run_prompt",
+                    request_id: "hidden-trailing",
+                    prompt: "Hello",
+                    timeout_ms: 8000,
+                    adapter: {
+                        id: "custom",
+                        input_selectors: ["#prompt"],
+                        send_selectors: ["#send"],
+                        response_selectors: [".reply"]
+                    }
+                }, {}, () => {})""")
+                await page.wait_for_function("() => events.some(e => e.type === 'prompt_done')", timeout=10000)
+                final = (await page.evaluate("events")).pop()
+                self.assertEqual(final["content"], "Visible reply before hidden nodes")
+            finally:
+                await browser.close(include_persistent=True)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(exercise(Path(tmp)))
+
+    def test_chatgpt_falls_back_to_response_selectors_when_user_stops_matching(self) -> None:
+        if importlib.util.find_spec("playwright") is None:
+            self.skipTest("Playwright is not installed")
+
+        async def exercise(root: Path) -> None:
+            browser = BrowserSessionManager(media_dir=root, profile_dir=root / "profile")
+            try:
+                page = await browser._ensure_page(headless=True)
+                await page.set_content("""
+                    <main>
+                      <div data-talvt-turn-state="complete">
+                        <div data-content-search-unit-key="a:0:user">Old question</div>
+                        <div data-chatgpt-assistant-response>
+                          <div data-response-body>
+                            <div data-markdown-text-style="assistant-message">Old answer</div>
+                          </div>
+                        </div>
+                      </div>
+                    </main>
+                    <form>
+                      <textarea id="prompt-textarea"></textarea>
+                      <button data-testid="send-button" type="submit">Send</button>
+                    </form>
+                """)
+                await page.evaluate("""() => {
+                    window.events = [];
+                    window.chrome = {runtime: {
+                        onMessage: {addListener(fn) {window.receive = fn;}},
+                        sendMessage(msg) {events.push(msg); return Promise.resolve();}
+                    }};
+                    document.querySelector("form").onsubmit = (ev) => {
+                        ev.preventDefault();
+                        const box = document.getElementById("prompt-textarea");
+                        box.value = "";
+                        const reply = document.createElement("div");
+                        reply.setAttribute("data-message-author-role", "assistant");
+                        const md = document.createElement("div");
+                        md.className = "markdown";
+                        md.textContent = '{"tool": "done", "answer": "Fallback worked"}';
+                        reply.appendChild(md);
+                        document.querySelector("main").appendChild(reply);
+                    };
+                }""")
+                await page.add_script_tag(path=ROOT / "extension" / "bridge_content.js")
+                await page.evaluate("""adapter => receive({
+                    type: "bridge_run_prompt",
+                    request_id: "chatgpt-fallback",
+                    adapter,
+                    prompt: "ALWAYS reply with exactly ONE valid JSON object: Say hello",
+                    timeout_ms: 8000,
+                }, {}, () => {})""", DEFAULT_WEB_ADAPTERS["chatgpt"])
+                await page.wait_for_function("() => events.some(e => e.type === 'prompt_done')", timeout=10000)
+                final = (await page.evaluate("events")).pop()
+                self.assertEqual(final["content"], '{"tool": "done", "answer": "Fallback worked"}')
             finally:
                 await browser.close(include_persistent=True)
 
@@ -568,8 +851,8 @@ class PlaywrightPersistentWebChatTests(unittest.TestCase):
 
 class StudioApiWebBridgeTests(unittest.TestCase):
     def setUp(self) -> None:
-        if importlib.util.find_spec("fastapi") is None:
-            self.skipTest("FastAPI is not installed in the validation-only environment")
+        if importlib.util.find_spec("fastapi") is None or importlib.util.find_spec("httpx") is None:
+            self.skipTest("FastAPI and httpx are not installed in the validation-only environment")
 
     def test_extension_ws_bridge_chat_companion_v1_and_webhook(self) -> None:
         from fastapi.testclient import TestClient

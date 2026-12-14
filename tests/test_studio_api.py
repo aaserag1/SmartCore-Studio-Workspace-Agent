@@ -120,8 +120,8 @@ class StudioSettingsPersistenceTests(unittest.TestCase):
 
 class StudioApiTests(unittest.TestCase):
     def setUp(self) -> None:
-        if importlib.util.find_spec("fastapi") is None:
-            self.skipTest("FastAPI is not installed in the validation-only environment")
+        if importlib.util.find_spec("fastapi") is None or importlib.util.find_spec("httpx") is None:
+            self.skipTest("FastAPI and httpx are not installed in the validation-only environment")
 
     def test_studio_api_endpoints_and_live_mock_chat(self) -> None:
         from fastapi.testclient import TestClient

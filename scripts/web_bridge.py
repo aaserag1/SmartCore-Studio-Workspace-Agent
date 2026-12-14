@@ -11,11 +11,12 @@ from datetime import datetime, timezone
 import hashlib
 import hmac
 import json
+import math
 from pathlib import Path
 import sys
 import time
 from typing import Any, AsyncIterator
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 import uuid
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -33,6 +34,138 @@ from bridge_config import BridgeConfigStore, PROJECT_ROOT, get_bridge_config_pat
 from bridge_prompt import format_messages_for_web_chat, latest_bridge_attachment  # noqa: E402
 
 
+_ALLOWED_PROBE_GROUPS = ("input", "send", "response", "stop", "error")
+_ALLOWED_PROBE_METRICS = ("total", "visible", "enabled", "matched")
+_MAX_DIAGNOSTIC_ELAPSED_MS = 86_400_000
+_MAX_DIAGNOSTIC_PROBE_COUNT = 1_000_000
+
+
+def _bounded_int(val: Any, *, maximum: int) -> int | None:
+    """Coerce a finite numeric/digit value to ``[0, maximum]``, rejecting bool/NaN/Inf."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        if val <= 0:
+            return 0
+        return maximum if val >= maximum else val
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            return None
+        if val <= 0:
+            return 0
+        return maximum if val >= maximum else int(val)
+    if isinstance(val, str):
+        text = val.strip()
+        if not text or len(text) > 64:
+            return None
+        try:
+            parsed = float(text)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(parsed):
+            return None
+        if parsed <= 0:
+            return 0
+        return maximum if parsed >= maximum else int(parsed)
+    return None
+
+
+def _sanitize_diagnostic_url(raw_url: Any) -> str | None:
+    """Strip credentials, query string, and fragment from diagnostic URLs."""
+    if not isinstance(raw_url, str):
+        return None
+    text = raw_url.strip()
+    if not text:
+        return None
+    try:
+        parsed = urlparse(text)
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme == "about":
+        path = parsed.path.strip()
+        return f"about:{path}"[:300] if path else None
+    if scheme not in ("http", "https"):
+        return None
+    host_port = parsed.netloc.rsplit("@", 1)[-1]
+    if not host_port:
+        return None
+    return urlunparse((scheme, host_port, parsed.path, "", "", ""))[:300]
+
+
+def _sanitize_diagnostics(raw: Any) -> dict[str, Any] | None:
+    """Validate and bound diagnostic metadata attached to extension errors."""
+    if not isinstance(raw, dict) or not raw:
+        return None
+    clean: dict[str, Any] = {}
+    for key in ("stage", "adapter_id", "submit_mode", "reject_reason"):
+        val = raw.get(key)
+        if isinstance(val, str) and val.strip():
+            clean[key] = val.strip()[:300]
+    clean_url = _sanitize_diagnostic_url(raw.get("url"))
+    if clean_url:
+        clean["url"] = clean_url
+    for key in ("saw_generating", "saw_reply_node", "confirmed_submission"):
+        val = raw.get(key)
+        if isinstance(val, bool):
+            clean[key] = val
+    elapsed = _bounded_int(raw.get("elapsed_ms"), maximum=_MAX_DIAGNOSTIC_ELAPSED_MS)
+    if elapsed is not None:
+        clean["elapsed_ms"] = elapsed
+    raw_probes = raw.get("probes")
+    if isinstance(raw_probes, dict) and raw_probes:
+        probes: dict[str, dict[str, int]] = {}
+        for group, counts in raw_probes.items():
+            if not isinstance(group, str) or group not in _ALLOWED_PROBE_GROUPS or not isinstance(counts, dict):
+                continue
+            entry: dict[str, int] = {}
+            for metric in _ALLOWED_PROBE_METRICS:
+                bounded = _bounded_int(counts.get(metric), maximum=_MAX_DIAGNOSTIC_PROBE_COUNT)
+                if bounded is not None:
+                    entry[metric] = bounded
+            if entry:
+                probes[group] = entry
+        if probes:
+            clean["probes"] = probes
+    return clean or None
+
+
+def _format_diagnostics_summary(diag: dict[str, Any]) -> str:
+    """Render a compact single-line diagnostic tag from sanitized failure metadata."""
+    parts: list[str] = []
+    for label, key in (
+        ("stage", "stage"),
+        ("adapter", "adapter_id"),
+        ("reason", "reject_reason"),
+        ("submit", "submit_mode"),
+    ):
+        if diag.get(key):
+            parts.append(f"{label}={diag[key]}")
+    for label, key in (
+        ("gen", "saw_generating"),
+        ("reply", "saw_reply_node"),
+        ("confirmed", "confirmed_submission"),
+    ):
+        if key in diag:
+            parts.append(f"{label}={1 if diag[key] else 0}")
+    probes = diag.get("probes")
+    if isinstance(probes, dict):
+        for label, group, num_key in (
+            ("in", "input", "visible"),
+            ("send", "send", "enabled"),
+            ("resp", "response", "visible"),
+        ):
+            grp = probes.get(group)
+            if isinstance(grp, dict) and "total" in grp:
+                parts.append(f"{label}={grp.get(num_key, 0)}/{grp['total']}")
+        err_grp = probes.get("error")
+        if isinstance(err_grp, dict) and "visible" in err_grp:
+            parts.append(f"err={err_grp['visible']}")
+    if "elapsed_ms" in diag:
+        parts.append(f"{diag['elapsed_ms']}ms")
+    return f"[diag: {' '.join(parts)}]" if parts else ""
+
+
 @dataclass
 class BridgeTabState:
     tab_id: str
@@ -43,6 +176,7 @@ class BridgeTabState:
     enabled: bool = True
     status: str = "ready"
     last_error: str = ""
+    last_diagnostics: dict[str, Any] | None = None
     image_attachments: bool = False
     active: bool = False
     updated_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
@@ -68,6 +202,7 @@ class BridgeTabState:
             "enabled": self.enabled,
             "status": self.status,
             "last_error": self.last_error,
+            "last_diagnostics": self.last_diagnostics,
             "image_attachments": self.image_attachments,
             "active": self.active,
             "updated_at": self.updated_at,
@@ -104,16 +239,24 @@ class WebBridgeManager:
         self._pw_status: str = "idle"
         self._pw_error: str = ""
 
-    def _record_event(self, event_type: str, summary: str, *, ok: bool = True) -> None:
-        self._events.appendleft(
-            {
-                "id": uuid.uuid4().hex[:10],
-                "type": event_type,
-                "summary": summary,
-                "ok": ok,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            }
-        )
+    def _record_event(
+        self,
+        event_type: str,
+        summary: str,
+        *,
+        ok: bool = True,
+        diagnostics: dict[str, Any] | None = None,
+    ) -> None:
+        event: dict[str, Any] = {
+            "id": uuid.uuid4().hex[:10],
+            "type": event_type,
+            "summary": summary,
+            "ok": ok,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+        if diagnostics:
+            event["diagnostics"] = diagnostics
+        self._events.appendleft(event)
 
     def _lock_for(self, target_id: str) -> asyncio.Lock:
         lock = self._target_locks.get(target_id)
@@ -555,6 +698,8 @@ class WebBridgeManager:
                     if tab_state:
                         tab_state.status = "ready"
                         tab_state.last_error = ""
+                        tab_state.last_diagnostics = None
+                        tab_state.updated_at = datetime.now(timezone.utc).isoformat()
                     yield await self._completed_reply(target, prompt, accumulated, latency_ms)
                     return
                 elif mtype == "prompt_needs_human":
@@ -566,6 +711,8 @@ class WebBridgeManager:
                     if tab_state:
                         tab_state.status = "needs_human_action"
                         tab_state.last_error = reason
+                        tab_state.last_diagnostics = None
+                        tab_state.updated_at = datetime.now(timezone.utc).isoformat()
                     self._record_event("bridge_needs_human", reason, ok=False)
                     await self.dispatch_webhook(
                         "bridge.needs_human",
@@ -575,12 +722,22 @@ class WebBridgeManager:
                     return
                 elif mtype == "prompt_error":
                     finished = not msg.get("cancel_local", False)
-                    err = str(msg.get("message") or "Extension bridge failed.")
+                    err = str(msg.get("message") or "Extension bridge failed.").strip() or "Extension bridge failed."
+                    diagnostics = _sanitize_diagnostics(msg.get("diagnostics"))
+                    if diagnostics and "[diag:" not in err:
+                        summary = _format_diagnostics_summary(diagnostics)
+                        if summary:
+                            err = f"{err} {summary}"
                     if tab_state:
                         tab_state.status = "error"
                         tab_state.last_error = err
-                    self._record_event("bridge_error", err, ok=False)
-                    yield {"type": "error", "message": err}
+                        tab_state.last_diagnostics = diagnostics
+                        tab_state.updated_at = datetime.now(timezone.utc).isoformat()
+                    self._record_event("bridge_error", err, ok=False, diagnostics=diagnostics)
+                    event: dict[str, Any] = {"type": "error", "message": err}
+                    if diagnostics:
+                        event["diagnostics"] = diagnostics
+                    yield event
                     return
         except asyncio.TimeoutError:
             err_msg = (
@@ -591,6 +748,8 @@ class WebBridgeManager:
             if tab_state:
                 tab_state.status = "error"
                 tab_state.last_error = err_msg
+                tab_state.last_diagnostics = None
+                tab_state.updated_at = datetime.now(timezone.utc).isoformat()
             self._record_event("bridge_timeout", err_msg, ok=False)
             yield {"type": "error", "message": err_msg}
             return
@@ -600,6 +759,8 @@ class WebBridgeManager:
             if tab_state:
                 tab_state.status = "error"
                 tab_state.last_error = err_msg
+                tab_state.last_diagnostics = None
+                tab_state.updated_at = datetime.now(timezone.utc).isoformat()
             self._record_event("bridge_error", err_msg, ok=False)
             yield {"type": "error", "message": err_msg}
             return

@@ -25,6 +25,8 @@ TOOL_FIELDS: dict[str, dict[str, Any]] = {
     "navigate": {"url": "https://...", "reason": "why"},
     "click": {"selector": "CSS selector", "reason": "why"},
     "fill": {"selector": "CSS selector", "value": "text", "submit": True, "reason": "why"},
+    "web_fetch": {"url": "https://...", "reason": "why"},
+    "browser_open": {"url": "https://...", "reason": "why"},
     "use_skill": {"name": "skill-name"},
     "mcp": {"server": "server-name", "name": "tool-name", "arguments": {}, "reason": "why"},
     "done": {"answer": "clear final answer in the user's language"},
@@ -45,6 +47,7 @@ WORKSPACE_EDIT_TOOLS = ("write_file", "edit_file")
 COMPUTER_READ_TOOLS = ("get_system_info", "list_processes", "list_os_dir", "capture_screen")
 COMPUTER_CONTROL_TOOLS = ("run_terminal", "open_app", "mouse_action", "keyboard_action")
 BROWSER_TOOLS = ("navigate", "click", "fill", "done")
+BROWSER_RESEARCH_TOOLS = ("web_fetch", "browser_open")
 
 
 def describe_tools(*names: str) -> str:

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useRef, useState, type ComponentType } from "react";
 import {
   Cpu,
   FolderOpen,
@@ -20,18 +20,8 @@ import {
   X,
 } from "lucide-react";
 import { api } from "./api";
-import { BrowserView } from "./components/BrowserView";
-import { ChatView } from "./components/ChatView";
-import { ComputerUseView } from "./components/ComputerUseView";
-import { DashboardView } from "./components/DashboardView";
-import { IntegrationsView } from "./components/IntegrationsView";
-import { KeyVaultView } from "./components/KeyVaultView";
-import { MediaStudioView } from "./components/MediaStudioView";
-import { QuickExtensionDrawer } from "./components/QuickExtensionDrawer";
-import { SettingsView } from "./components/SettingsView";
-import { SkillsView } from "./components/SkillsView";
 import { StudioHome } from "./components/StudioHome";
-import { WebBridgeView } from "./components/WebBridgeView";
+import { useEscapeLayer } from "./components/useEscapeLayer";
 import { Badge, Button, IconButton, Skeleton, StatusDot, gatewayTone } from "./components/ui";
 import { STRINGS } from "./i18n";
 import type {
@@ -44,11 +34,58 @@ import type {
   Language,
   PresetItem,
   StatsResponse,
-  StudioSettings,
   TabId,
   WorkspaceRecentFolder,
   WorkspaceTreeResponse,
 } from "./types";
+
+const POLL_INTERVAL_MS = 3500;
+
+function lazyNamed<TProps, TKey extends string>(
+  loader: () => Promise<Record<TKey, ComponentType<TProps>>>,
+  exportName: TKey,
+) {
+  return lazy(() => loader().then((mod) => ({ default: mod[exportName] })));
+}
+
+const BrowserView = lazyNamed(() => import("./components/BrowserView"), "BrowserView");
+const ChatView = lazyNamed(() => import("./components/ChatView"), "ChatView");
+const ComputerUseView = lazyNamed(() => import("./components/ComputerUseView"), "ComputerUseView");
+const DashboardView = lazyNamed(() => import("./components/DashboardView"), "DashboardView");
+const IntegrationsView = lazyNamed(() => import("./components/IntegrationsView"), "IntegrationsView");
+const KeyVaultView = lazyNamed(() => import("./components/KeyVaultView"), "KeyVaultView");
+const MediaStudioView = lazyNamed(() => import("./components/MediaStudioView"), "MediaStudioView");
+const QuickExtensionDrawer = lazyNamed(() => import("./components/QuickExtensionDrawer"), "QuickExtensionDrawer");
+const SettingsView = lazyNamed(() => import("./components/SettingsView"), "SettingsView");
+const SkillsView = lazyNamed(() => import("./components/SkillsView"), "SkillsView");
+const WebBridgeView = lazyNamed(() => import("./components/WebBridgeView"), "WebBridgeView");
+
+function ViewSkeleton({ label }: { label: string }) {
+  return (
+    <div aria-busy="true" aria-label={label} className="space-y-4">
+      <Skeleton className="h-20 w-full" />
+      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        {[0, 1, 2, 3].map((i) => (
+          <Skeleton key={i} className="h-24" />
+        ))}
+      </div>
+      <Skeleton className="h-64 w-full" />
+    </div>
+  );
+}
+
+function QuickDrawerSkeleton({ label }: { label: string }) {
+  return (
+    <div aria-busy="true" aria-label={label} className="fixed inset-0 z-50 flex justify-end bg-slate-950/60 backdrop-blur-sm">
+      <div className="flex h-full w-full max-w-md flex-col gap-4 border-s border-slate-800 bg-slate-950 p-5 shadow-2xl">
+        <Skeleton className="h-10 w-full" />
+        <Skeleton className="h-9 w-full" />
+        <Skeleton className="w-full flex-1" />
+        <Skeleton className="h-14 w-full" />
+      </div>
+    </div>
+  );
+}
 
 export function App() {
   const [tab, setTab] = useState<TabId>("home");
@@ -70,12 +107,37 @@ export function App() {
   const [recentWorkspaces, setRecentWorkspaces] = useState<WorkspaceRecentFolder[]>([]);
   const [activeWorkspace, setActiveWorkspace] = useState<WorkspaceTreeResponse | null>(null);
   const [quickAddonOpen, setQuickAddonOpen] = useState(false);
+  const [quickAddonLoaded, setQuickAddonLoaded] = useState(false);
   const [quickAddonTab, setQuickAddonTab] = useState<"companion" | "install">("companion");
   const [cmdOpen, setCmdOpen] = useState(false);
   const [cmdQuery, setCmdQuery] = useState("");
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [busyGateway, setBusyGateway] = useState(false);
   const [apiError, setApiError] = useState<string | null>(null);
+  const tabRef = useRef<TabId>(tab);
+  tabRef.current = tab;
+  const prevTabRef = useRef<TabId>(tab);
+  const mountedRef = useRef(true);
+  const bootstrappedRef = useRef(false);
+  const seqRef = useRef({
+    health: 0,
+    stats: 0,
+    logs: 0,
+    bridge: 0,
+    browser: 0,
+    bootstrap: 0,
+  });
+
+  const reportError = useCallback((message: string | null) => {
+    setApiError(message);
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const lang: Language = health?.settings.language === "en" ? "en" : "ar";
   const t = STRINGS[lang];
@@ -85,12 +147,11 @@ export function App() {
     document.documentElement.dir = lang === "ar" ? "rtl" : "ltr";
   }, [lang]);
 
+  useEscapeLayer(mobileNavOpen, () => setMobileNavOpen(false));
+  useEscapeLayer(cmdOpen, () => setCmdOpen(false));
+
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") {
-        setCmdOpen(false);
-        setMobileNavOpen(false);
-      }
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "k") {
         ev.preventDefault();
         setCmdOpen((v) => !v);
@@ -100,7 +161,13 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  const refreshAll = async () => {
+  const refreshAll = useCallback(async (isCancelled?: () => boolean) => {
+    const healthSeq = ++seqRef.current.health;
+    const statsSeq = ++seqRef.current.stats;
+    const logsSeq = ++seqRef.current.logs;
+    const bridgeSeq = ++seqRef.current.bridge;
+    const browserSeq = ++seqRef.current.browser;
+    const bootstrapSeq = ++seqRef.current.bootstrap;
     try {
       const [h, s, l, k, p, i, c, b, br, rw] = await Promise.all([
         api.health(),
@@ -114,41 +181,191 @@ export function App() {
         api.browserStatus().catch(() => null),
         api.recentWorkspaces().catch(() => ({ recent_folders: [] })),
       ]);
-      setHealth(h);
-      setStats(s);
-      setLogs(l.lines);
-      setKeys(k);
-      setPresets(p.presets);
-      setIntegrations(i);
-      setCapabilities(c.modules);
-      if (b) setBridgeStatus(b);
-      if (br) setBrowserState(br);
-      setRecentWorkspaces(rw.recent_folders);
-      setApiError(null);
+      if (isCancelled?.() || !mountedRef.current) return;
+      if (seqRef.current.health === healthSeq) setHealth(h);
+      if (seqRef.current.stats === statsSeq) setStats(s);
+      if (seqRef.current.logs === logsSeq) setLogs(l.lines);
+      if (seqRef.current.bootstrap === bootstrapSeq) {
+        setKeys(k);
+        setPresets(p.presets);
+        setIntegrations(i);
+        setCapabilities(c.modules);
+        setRecentWorkspaces(rw.recent_folders);
+      }
+      if (b && seqRef.current.bridge === bridgeSeq) setBridgeStatus(b);
+      if (br && seqRef.current.browser === browserSeq) setBrowserState(br);
+      bootstrappedRef.current = true;
+      reportError(null);
     } catch (err) {
-      setApiError(err instanceof Error ? err.message : "Backend unavailable");
+      if (isCancelled?.() || !mountedRef.current) return;
+      reportError(err instanceof Error ? err.message : "Backend unavailable");
     }
-  };
+  }, [reportError]);
+
+  const pollTick = useCallback(async (isCancelled: () => boolean) => {
+    const activeTab = tabRef.current;
+    const healthSeq = ++seqRef.current.health;
+    const logsSeq = activeTab === "dashboard" ? ++seqRef.current.logs : 0;
+    const statsSeq = activeTab === "dashboard" ? ++seqRef.current.stats : 0;
+    const bridgeSeq = activeTab !== "bridge" ? ++seqRef.current.bridge : 0;
+
+    const [nextHealth, nextLogs, nextStats, nextBridge] = await Promise.all([
+      api.health().catch(() => null),
+      activeTab === "dashboard" ? api.gatewayLogs().catch(() => null) : Promise.resolve(null),
+      activeTab === "dashboard" ? api.getStats().catch(() => null) : Promise.resolve(null),
+      activeTab !== "bridge" ? api.getBridgeStatus().catch(() => null) : Promise.resolve(null),
+    ]);
+    if (isCancelled() || !mountedRef.current) return;
+    if (nextHealth && seqRef.current.health === healthSeq) setHealth(nextHealth);
+    if (nextLogs && seqRef.current.logs === logsSeq) setLogs(nextLogs.lines);
+    if (nextStats && seqRef.current.stats === statsSeq) setStats(nextStats);
+    if (nextBridge && seqRef.current.bridge === bridgeSeq) setBridgeStatus(nextBridge);
+  }, []);
+
+  const refreshStats = useCallback(async () => {
+    const statsSeq = ++seqRef.current.stats;
+    try {
+      const nextStats = await api.getStats();
+      if (mountedRef.current && seqRef.current.stats === statsSeq) {
+        setStats(nextStats);
+      }
+    } catch {
+      // Ignore transient stats refresh errors.
+    }
+  }, []);
+
+  const refreshQuickDrawer = useCallback(async (isCancelled?: () => boolean) => {
+    const bridgeSeq = ++seqRef.current.bridge;
+    const browserSeq = ++seqRef.current.browser;
+    const [b, br] = await Promise.all([
+      api.getBridgeStatus().catch(() => null),
+      api.browserStatus().catch(() => null),
+    ]);
+    if (isCancelled?.() || !mountedRef.current) return;
+    if (b && seqRef.current.bridge === bridgeSeq) setBridgeStatus(b);
+    if (br && seqRef.current.browser === browserSeq) setBrowserState(br);
+  }, []);
 
   useEffect(() => {
-    void refreshAll();
-    const timer = setInterval(() => {
+    let disposed = false;
+    let timerId: number | undefined;
+    let inFlight = false;
+    let catchUpPending = false;
+
+    const clearTimer = () => {
+      if (timerId !== undefined) {
+        window.clearTimeout(timerId);
+        timerId = undefined;
+      }
+    };
+
+    const scheduleNext = () => {
+      clearTimer();
+      if (disposed || document.visibilityState === "hidden") return;
+      timerId = window.setTimeout(() => {
+        timerId = undefined;
+        void runCycle();
+      }, POLL_INTERVAL_MS);
+    };
+
+    const runTask = async (task: () => Promise<void>) => {
+      if (disposed) return;
+      if (inFlight) {
+        catchUpPending = true;
+        return;
+      }
+      inFlight = true;
+      clearTimer();
+      try {
+        await task();
+      } finally {
+        inFlight = false;
+        if (!disposed && document.visibilityState !== "hidden") {
+          if (catchUpPending) {
+            catchUpPending = false;
+            void runCycle();
+          } else {
+            scheduleNext();
+          }
+        } else {
+          catchUpPending = false;
+        }
+      }
+    };
+
+    const runCycle = () => {
+      if (disposed || document.visibilityState === "hidden") return Promise.resolve();
+      if (!bootstrappedRef.current) {
+        return runTask(() => refreshAll(() => disposed));
+      }
+      return runTask(() => pollTick(() => disposed));
+    };
+
+    const onVisibilityChange = () => {
+      if (disposed) return;
+      if (document.visibilityState === "hidden") {
+        clearTimer();
+        return;
+      }
+      void runCycle();
+    };
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    void runTask(() => refreshAll(() => disposed));
+
+    return () => {
+      disposed = true;
+      clearTimer();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [pollTick, refreshAll]);
+
+  useEffect(() => {
+    const prev = prevTabRef.current;
+    prevTabRef.current = tab;
+    let cancelled = false;
+
+    if (tab === "dashboard") {
+      const logsSeq = ++seqRef.current.logs;
+      const statsSeq = ++seqRef.current.stats;
       void Promise.all([
-        api.health(),
-        api.gatewayLogs(),
-        api.getStats(),
-        api.getBridgeStatus().catch(() => null),
-      ])
-        .then(([h, l, s, b]) => {
-          setHealth(h);
-          setLogs(l.lines);
-          setStats(s);
-          if (b) setBridgeStatus(b);
-        })
-        .catch(() => undefined);
-    }, 3500);
-    return () => clearInterval(timer);
-  }, []);
+        api.gatewayLogs().catch(() => null),
+        api.getStats().catch(() => null),
+      ]).then(([l, s]) => {
+        if (cancelled || !mountedRef.current) return;
+        if (l && seqRef.current.logs === logsSeq) setLogs(l.lines);
+        if (s && seqRef.current.stats === statsSeq) setStats(s);
+      });
+    }
+
+    if (prev === "bridge" && tab !== "bridge") {
+      const bridgeSeq = ++seqRef.current.bridge;
+      void api.getBridgeStatus().catch(() => null).then((b) => {
+        if (!cancelled && mountedRef.current && b && seqRef.current.bridge === bridgeSeq) {
+          setBridgeStatus(b);
+        }
+      });
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [tab]);
+
+  useEffect(() => {
+    if (!quickAddonOpen) return;
+    let cancelled = false;
+    void refreshQuickDrawer(() => cancelled);
+    return () => {
+      cancelled = true;
+    };
+  }, [quickAddonOpen, refreshQuickDrawer]);
+
+  const openQuickAddon = (nextTab: "companion" | "install") => {
+    setQuickAddonTab(nextTab);
+    setQuickAddonLoaded(true);
+    setQuickAddonOpen(true);
+  };
 
   const handleGatewayAction = async (action: "start" | "stop" | "restart") => {
     setBusyGateway(true);
@@ -166,9 +383,11 @@ export function App() {
       }
       await refreshAll();
     } catch (err) {
-      setApiError(err instanceof Error ? err.message : "Gateway action failed");
+      if (mountedRef.current) {
+        reportError(err instanceof Error ? err.message : "Gateway action failed");
+      }
     } finally {
-      setBusyGateway(false);
+      if (mountedRef.current) setBusyGateway(false);
     }
   };
 
@@ -203,10 +422,10 @@ export function App() {
       const picked = folderPath ?? await pickFolder?.();
       if (!picked) return;
       await handleAttachWorkspace(picked);
-      setApiError(null);
+      reportError(null);
       openChat(conversationId);
     } catch (err) {
-      setApiError(err instanceof Error ? err.message : t.couldNotOpenFolder);
+      reportError(err instanceof Error ? err.message : t.couldNotOpenFolder);
     }
   };
 
@@ -257,14 +476,6 @@ export function App() {
     { label: t.navGroupStudio, ids: ["images", "videos"] as TabId[] },
     { label: t.navGroupManage, ids: ["dashboard", "keys", "integrations", "settings"] as TabId[] },
   ];
-
-  const defaultSettings: StudioSettings = health?.settings ?? {
-    language: "ar",
-    auto_start_gateway: false,
-    allow_partial_providers: true,
-    host: "127.0.0.1",
-    port: 4000,
-  };
 
   const activeNav = navItems.find((n) => n.id === tab);
   const gatewayLabel = (status: string | undefined) =>
@@ -412,10 +623,7 @@ export function App() {
               size="sm"
               variant="secondary"
               aria-label={t.quickAddonBtn}
-              onClick={() => {
-                setQuickAddonTab("companion");
-                setQuickAddonOpen(true);
-              }}
+              onClick={() => openQuickAddon("companion")}
               icon={<Puzzle className="h-3.5 w-3.5" />}
             >
               <span className="hidden sm:inline">{t.quickAddonBtn}</span>
@@ -432,19 +640,9 @@ export function App() {
               </Button>
             </div>
           )}
-          {!health && !apiError && (
-            <div aria-busy="true" aria-label={t.loadingStudio} className="space-y-4">
-              <Skeleton className="h-20 w-full" />
-              <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-                {[0, 1, 2, 3].map((i) => (
-                  <Skeleton key={i} className="h-24" />
-                ))}
-              </div>
-              <Skeleton className="h-64 w-full" />
-            </div>
-          )}
-
-          {tab === "home" && health && (
+          {!health ? (
+            !apiError && <ViewSkeleton label={t.loadingStudio} />
+          ) : tab === "home" ? (
             <StudioHome
               t={t}
               lang={lang}
@@ -453,129 +651,165 @@ export function App() {
               onSelectChat={openChat}
               onOpenProject={(folderPath) => void handleOpenFolderInChat(folderPath, true)}
             />
-          )}
+          ) : (
+            <Suspense fallback={<ViewSkeleton label={t.loadingStudio} />}>
+              {tab === "dashboard" && (
+                <DashboardView
+                  t={t}
+                  gateway={health.gateway}
+                  activePreset={health.active_preset}
+                  presets={presets}
+                  keys={keys}
+                  stats={stats}
+                  logs={logs}
+                  busy={busyGateway}
+                  onStart={() => void handleGatewayAction("start")}
+                  onStop={() => void handleGatewayAction("stop")}
+                  onRestart={() => void handleGatewayAction("restart")}
+                  onResetStats={() => {
+                    const statsSeq = ++seqRef.current.stats;
+                    void api
+                      .resetStats()
+                      .then((nextStats) => {
+                        if (mountedRef.current && seqRef.current.stats === statsSeq) {
+                          setStats(nextStats);
+                        }
+                      })
+                      .catch((err) => {
+                        if (mountedRef.current) {
+                          reportError(err instanceof Error ? err.message : "Failed to reset stats");
+                        }
+                      });
+                  }}
+                  onApplyPreset={(presetName) =>
+                    void api
+                      .applyPreset(presetName)
+                      .then(() => refreshAll())
+                      .catch((err) => {
+                        if (mountedRef.current) {
+                          reportError(err instanceof Error ? err.message : "Failed to apply preset");
+                        }
+                      })
+                  }
+                  onNavigateTab={navigate}
+                />
+              )}
 
-          {tab === "dashboard" && health && (
-            <DashboardView
-              t={t}
-              gateway={health.gateway}
-              activePreset={health.active_preset}
-              presets={presets}
-              keys={keys}
-              stats={stats}
-              logs={logs}
-              busy={busyGateway}
-              onStart={() => void handleGatewayAction("start")}
-              onStop={() => void handleGatewayAction("stop")}
-              onRestart={() => void handleGatewayAction("restart")}
-              onResetStats={async () => {
-                setStats(await api.resetStats());
-              }}
-              onApplyPreset={(presetName) =>
-                void api.applyPreset(presetName).then(() => refreshAll())
-              }
-              onNavigateTab={navigate}
-            />
-          )}
+              {tab === "chat" && (
+                <ChatView
+                  t={t}
+                  initialConversationId={chatEntry?.conversationId}
+                  workspacePickerRequest={chatEntry?.workspacePickerRequest}
+                  initialInput={chatEntry?.prefill}
+                  initialModel={chatEntry?.model}
+                  models={health.models}
+                  keyInventory={keys}
+                  activeWorkspace={activeWorkspace}
+                  recentWorkspaces={recentWorkspaces}
+                  onAttachWorkspace={handleAttachWorkspace}
+                  onClearWorkspace={() => setActiveWorkspace(null)}
+                  onStatsRefresh={() => void refreshStats()}
+                  onManageMcp={() => navigate("integrations")}
+                />
+              )}
 
-          {tab === "chat" && (
-            <ChatView
-              t={t}
-              initialConversationId={chatEntry?.conversationId}
-              workspacePickerRequest={chatEntry?.workspacePickerRequest}
-              initialInput={chatEntry?.prefill}
-              initialModel={chatEntry?.model}
-              models={health?.models ?? []}
-              keyInventory={keys}
-              activeWorkspace={activeWorkspace}
-              recentWorkspaces={recentWorkspaces}
-              onAttachWorkspace={handleAttachWorkspace}
-              onClearWorkspace={() => setActiveWorkspace(null)}
-              onStatsRefresh={() => void api.getStats().then(setStats)}
-              onManageMcp={() => navigate("integrations")}
-            />
-          )}
+              {tab === "computer" && (
+                <ComputerUseView
+                  t={t}
+                  onOpenFolderInChat={(p) => void handleOpenFolderInChat(p)}
+                />
+              )}
 
-          {tab === "computer" && (
-            <ComputerUseView
-              t={t}
-              onOpenFolderInChat={(p) => void handleOpenFolderInChat(p)}
-            />
-          )}
+              {tab === "browser" && (
+                <BrowserView t={t} models={health.models} />
+              )}
 
-          {tab === "browser" && (
-            <BrowserView t={t} models={health?.models ?? []} />
-          )}
+              {tab === "bridge" && (
+                <WebBridgeView
+                  t={t}
+                  onRefreshAll={() => void refreshAll()}
+                  onStatusChange={(next) => {
+                    seqRef.current.bridge += 1;
+                    setBridgeStatus(next);
+                  }}
+                />
+              )}
 
-          {tab === "bridge" && (
-            <WebBridgeView t={t} onRefreshAll={() => void refreshAll()} />
-          )}
+              {tab === "images" && (
+                <MediaStudioView mode="image" t={t} />
+              )}
 
-          {tab === "images" && (
-            <MediaStudioView mode="image" t={t} />
-          )}
+              {tab === "videos" && (
+                <MediaStudioView mode="video" t={t} />
+              )}
 
-          {tab === "videos" && (
-            <MediaStudioView mode="video" t={t} />
-          )}
+              {tab === "keys" && (
+                <KeyVaultView
+                  t={t}
+                  lang={lang}
+                  inventory={keys}
+                  presets={presets}
+                  activePreset={health.active_preset}
+                  onRefresh={() => void refreshAll()}
+                  onInventoryChange={(nextKeys) => {
+                    seqRef.current.bootstrap += 1;
+                    setKeys(nextKeys);
+                  }}
+                  onTryModel={(model) => {
+                    setChatEntry({ conversationId: null, workspacePickerRequest: 0, model });
+                    setTab("chat");
+                  }}
+                />
+              )}
 
-          {tab === "keys" && (
-            <KeyVaultView
-              t={t}
-              lang={lang}
-              inventory={keys}
-              presets={presets}
-              activePreset={health?.active_preset ?? "default"}
-              onRefresh={() => void refreshAll()}
-              onInventoryChange={setKeys}
-              onTryModel={(model) => {
-                setChatEntry({ conversationId: null, workspacePickerRequest: 0, model });
-                setTab("chat");
-              }}
-            />
-          )}
+              {tab === "skills" && (
+                <SkillsView
+                  t={t}
+                  workspaceRoot={activeWorkspace?.root ?? null}
+                  onUseSkill={(name) => {
+                    // Start a fresh chat with the command typed in, ready for arguments.
+                    setChatEntry({ conversationId: null, workspacePickerRequest: 0, prefill: `/${name} ` });
+                    setTab("chat");
+                  }}
+                />
+              )}
 
-          {tab === "skills" && (
-            <SkillsView
-              t={t}
-              workspaceRoot={activeWorkspace?.root ?? null}
-              onUseSkill={(name) => {
-                // Start a fresh chat with the command typed in, ready for arguments.
-                setChatEntry({ conversationId: null, workspacePickerRequest: 0, prefill: `/${name} ` });
-                setTab("chat");
-              }}
-            />
-          )}
+              {tab === "integrations" && (
+                <IntegrationsView t={t} integrations={integrations} />
+              )}
 
-          {tab === "integrations" && (
-            <IntegrationsView t={t} integrations={integrations} />
-          )}
-
-          {tab === "settings" && (
-            <SettingsView
-              t={t}
-              settings={defaultSettings}
-              capabilities={capabilities}
-              onSaved={(next) => {
-                setHealth((prev) => (prev ? { ...prev, settings: next } : prev));
-              }}
-            />
+              {tab === "settings" && (
+                <SettingsView
+                  t={t}
+                  settings={health.settings}
+                  capabilities={capabilities}
+                  onSaved={(next) => {
+                    seqRef.current.health += 1;
+                    setHealth((prev) => (prev ? { ...prev, settings: next } : prev));
+                  }}
+                />
+              )}
+            </Suspense>
           )}
         </main>
       </div>
 
       {/* In-App Quick Companion & Extension Add-on Drawer */}
-      <QuickExtensionDrawer
-        open={quickAddonOpen}
-        initialTab={quickAddonTab}
-        t={t}
-        models={health?.models ?? []}
-        bridgeStatus={bridgeStatus}
-        browserState={browserState}
-        activeWorkspace={activeWorkspace}
-        onClose={() => setQuickAddonOpen(false)}
-        onRefreshBridge={() => void refreshAll()}
-      />
+      {quickAddonLoaded && (
+        <Suspense fallback={quickAddonOpen ? <QuickDrawerSkeleton label={t.loadingStudio} /> : null}>
+          <QuickExtensionDrawer
+            open={quickAddonOpen}
+            initialTab={quickAddonTab}
+            t={t}
+            models={health?.models ?? []}
+            bridgeStatus={bridgeStatus}
+            browserState={browserState}
+            activeWorkspace={activeWorkspace}
+            onClose={() => setQuickAddonOpen(false)}
+            onRefreshBridge={() => void refreshQuickDrawer()}
+          />
+        </Suspense>
+      )}
 
       {/* Command Palette (Ctrl+K) */}
       {cmdOpen && (
@@ -642,8 +876,7 @@ export function App() {
               <button
                 onClick={() => {
                   setCmdOpen(false);
-                  setQuickAddonTab("install");
-                  setQuickAddonOpen(true);
+                  openQuickAddon("install");
                 }}
                 className="flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-fg-muted hover:bg-surface-2 hover:text-fg"
               >

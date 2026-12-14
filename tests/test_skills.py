@@ -159,8 +159,8 @@ class _Gateway:
 
 class ChatRouteSkillTests(unittest.TestCase):
     def setUp(self) -> None:
-        if importlib.util.find_spec("fastapi") is None:
-            self.skipTest("FastAPI is not installed in the validation-only environment")
+        if importlib.util.find_spec("fastapi") is None or importlib.util.find_spec("httpx") is None:
+            self.skipTest("FastAPI and httpx are not installed in the validation-only environment")
 
     def _client(self, tmp: Path) -> tuple[Any, Any, list[list[dict[str, Any]]]]:
         from fastapi import FastAPI

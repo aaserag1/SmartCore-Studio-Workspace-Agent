@@ -3,14 +3,12 @@ import { AlertTriangle, FileJson, Plus, PlugZap, RefreshCw, ShieldCheck } from "
 import { api } from "../api";
 import type { McpServerStatus } from "../types";
 import { Button, EmptyState, Panel, PanelHeader, Skeleton } from "./ui";
-import { Modal } from "./SkillsView";
+import { Modal } from "./Modal";
 import { LaunchPreview } from "./mcp/LaunchPreview";
 import { ServerEditor } from "./mcp/ServerEditor";
 import { ServerRow } from "./mcp/ServerRow";
 import { type Draft, EMPTY_DRAFT, draftFromServer, draftToConfig } from "./mcp/serverDraft";
 import { FIELD } from "./mcp/styles";
-
-export { launchLine } from "./mcp/LaunchPreview";
 
 export function McpServersPanel({ t }: { t: Record<string, string> }) {
   const [data, setData] = useState<{ available: boolean; config_path: string; servers: McpServerStatus[] } | null>(null);
@@ -181,8 +179,8 @@ export function McpServersPanel({ t }: { t: Record<string, string> }) {
       )}
 
       {trusting && (
-        <Modal onClose={() => setTrusting(null)} closeLabel={t.mcpCancel}>
-          <h3 className="mb-2 pe-8 text-[15px] font-semibold text-fg">{t.mcpTrust}</h3>
+        <Modal onClose={() => setTrusting(null)} closeLabel={t.mcpCancel} labelledBy="mcp-trust-dialog-title">
+          <h3 id="mcp-trust-dialog-title" className="mb-2 pe-8 text-[15px] font-semibold text-fg">{t.mcpTrust}</h3>
           <p className="mb-3 text-[13px] text-fg-muted">{t.mcpTrustConfirm}</p>
           <LaunchPreview server={trusting} />
           <div className="mt-4 flex justify-end gap-2">
@@ -209,8 +207,8 @@ export function McpServersPanel({ t }: { t: Record<string, string> }) {
       )}
 
       {importText !== null && (
-        <Modal onClose={() => setImportText(null)} closeLabel={t.mcpCancel} wide>
-          <h3 className="mb-1 pe-8 text-[15px] font-semibold text-fg">{t.mcpImport}</h3>
+        <Modal onClose={() => setImportText(null)} closeLabel={t.mcpCancel} labelledBy="mcp-import-dialog-title" wide>
+          <h3 id="mcp-import-dialog-title" className="mb-1 pe-8 text-[15px] font-semibold text-fg">{t.mcpImport}</h3>
           <p className="mb-3 text-xs text-fg-muted">{t.mcpImportHint}</p>
           <textarea
             dir="ltr"

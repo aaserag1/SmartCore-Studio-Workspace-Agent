@@ -182,8 +182,8 @@ class ComputerUseUnitTests(unittest.TestCase):
 
 class StudioApiComputerUseTests(unittest.TestCase):
     def setUp(self) -> None:
-        if importlib.util.find_spec("fastapi") is None:
-            self.skipTest("FastAPI is not installed in the validation-only environment")
+        if importlib.util.find_spec("fastapi") is None or importlib.util.find_spec("httpx") is None:
+            self.skipTest("FastAPI and httpx are not installed in the validation-only environment")
 
     def test_computer_endpoints_chat_approval_and_media_route(self) -> None:
         from fastapi.testclient import TestClient
