@@ -212,11 +212,20 @@ class BridgeConfigStore:
                     for s in (spec.get("stop_selectors") or existing.get("stop_selectors") or [])
                     if str(s).strip()
                 ],
+                "error_selectors": [
+                    str(s).strip()
+                    for s in (
+                        spec["error_selectors"]
+                        if "error_selectors" in spec and spec["error_selectors"] is not None
+                        else (existing.get("error_selectors") or [])
+                    )
+                    if str(s).strip()
+                ],
                 "submit_on_enter": bool(spec.get("submit_on_enter", existing.get("submit_on_enter", True))),
             }
         )
         for field_name in ("attachment_input_selectors", "attachment_button_selectors", "attachment_ready_selectors"):
-            if field_name in spec:
+            if field_name in spec and spec[field_name] is not None:
                 existing[field_name] = [str(value).strip() for value in spec[field_name] if str(value).strip()]
         if "single_container" in spec:
             existing["single_container"] = bool(spec["single_container"])

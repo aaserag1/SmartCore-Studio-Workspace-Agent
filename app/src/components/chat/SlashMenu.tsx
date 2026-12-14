@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import type { SkillMode } from "../../types";
-import { modeLabel } from "../SkillsView";
+import { modeLabel } from "../skillHelpers";
 
 export interface SlashItem {
   name: string;

@@ -31,7 +31,8 @@ import { LocalModelPanel } from "./chat/LocalModelPanel";
 import { Button, IconButton } from "./ui";
 import { McpPicker } from "./chat/McpPicker";
 import { Message } from "./chat/Message";
-import { Modal } from "./chat/Modal";
+import { Modal } from "./Modal";
+import { useEscapeLayer } from "./useEscapeLayer";
 import { SlashMenu, type SlashItem } from "./chat/SlashMenu";
 import { ToolChip } from "./chat/ToolChip";
 import { useMcpSelection } from "./chat/useMcpSelection";
@@ -207,27 +208,8 @@ export function ChatView({
     }
   }, [input]);
 
-  useEffect(() => {
-    if (!historyOpen) return;
-    const onEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setHistoryOpen(false);
-    };
-    window.addEventListener("keydown", onEscape);
-    return () => window.removeEventListener("keydown", onEscape);
-  }, [historyOpen]);
-
-  useEffect(() => {
-    if (!showPathModal && !previewFile && !routingOpen) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setShowPathModal(false);
-        setPreviewFile(null);
-        setRoutingOpen(false);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [showPathModal, previewFile, routingOpen]);
+  useEscapeLayer(historyOpen, () => setHistoryOpen(false));
+  useEscapeLayer(routingOpen, () => setRoutingOpen(false));
 
   const handleNewChat = () => {
     if (sending) return;
@@ -723,10 +705,7 @@ export function ChatView({
                   icon={<Monitor className="h-3.5 w-3.5" />}
                   label={t.useComputerTool}
                   text={t.chatComputer}
-                  onClick={() => {
-                    setUseComputer((v) => !v);
-                    if (!useComputer) setUseBrowser(false);
-                  }}
+                  onClick={() => setUseComputer((v) => !v)}
                   pressed
                 />
                 <ToolChip
@@ -734,10 +713,7 @@ export function ChatView({
                   icon={<Globe className="h-3.5 w-3.5" />}
                   label={t.useBrowserTool}
                   text={t.chatWeb}
-                  onClick={() => {
-                    setUseBrowser((v) => !v);
-                    if (!useBrowser) setUseComputer(false);
-                  }}
+                  onClick={() => setUseBrowser((v) => !v)}
                   pressed
                 />
                 <McpPicker
@@ -780,7 +756,7 @@ export function ChatView({
 
       {/* Folder path dialog (browser fallback when there is no native picker) */}
       {showPathModal && (
-        <Modal onClose={() => setShowPathModal(false)} labelledBy="workspace-path-dialog-title" t={t}>
+        <Modal onClose={() => setShowPathModal(false)} labelledBy="workspace-path-dialog-title" closeLabel={t.closeMenu} size="md">
           <h3 id="workspace-path-dialog-title" className="mb-4 text-sm font-semibold text-fg">
             {t.selectFolder}
           </h3>
@@ -821,7 +797,7 @@ export function ChatView({
       )}
 
       {previewFile && (
-        <Modal onClose={() => setPreviewFile(null)} label={previewFile.path} wide t={t}>
+        <Modal onClose={() => setPreviewFile(null)} label={previewFile.path} closeLabel={t.closeMenu} wide>
           <div className="mb-3 flex items-center gap-2">
             <FileCode2 className="h-4 w-4 text-fg-subtle" />
             <code dir="ltr" className="truncate text-xs font-medium text-fg">

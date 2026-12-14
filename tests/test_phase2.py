@@ -251,8 +251,8 @@ class MediaStudioTests(unittest.TestCase):
             asyncio.run(_run(Path(tmp)))
 
     def test_studio_api_media_file_serving_and_capabilities(self) -> None:
-        if importlib.util.find_spec("fastapi") is None:
-            self.skipTest("FastAPI is not installed in the validation-only environment")
+        if importlib.util.find_spec("fastapi") is None or importlib.util.find_spec("httpx") is None:
+            self.skipTest("FastAPI and httpx are not installed in the validation-only environment")
 
         from fastapi.testclient import TestClient
 

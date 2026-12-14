@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Check,
   Copy,
@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import type { BridgeStatusResponse, BrowserState, WorkspaceTreeResponse } from "../types";
+import { useEscapeLayer } from "./useEscapeLayer";
 
 interface QuickExtensionDrawerProps {
   open: boolean;
@@ -44,6 +45,18 @@ export function QuickExtensionDrawer({
   const [busy, setBusy] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const streamSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      streamSeqRef.current += 1;
+    };
+  }, []);
+
+  useEscapeLayer(open, onClose);
 
   useEffect(() => {
     if (open) setSubTab(initialTab);
@@ -96,6 +109,7 @@ export function QuickExtensionDrawer({
   const runQuickPrompt = async (mode: string, customText?: string) => {
     const text = (customText ?? prompt).trim();
     if (!text && mode === "ask") return;
+    const seq = ++streamSeqRef.current;
     setBusy(true);
     setError(null);
     setAnswer("");
@@ -112,6 +126,7 @@ export function QuickExtensionDrawer({
           save_to_chat: true,
         },
         (ev) => {
+          if (!mountedRef.current || streamSeqRef.current !== seq) return;
           if (ev.type === "delta" && typeof ev.content === "string") {
             acc += ev.content;
             setAnswer(acc);
@@ -125,11 +140,17 @@ export function QuickExtensionDrawer({
           }
         }
       );
-      if (customText === undefined) setPrompt("");
+      if (mountedRef.current && streamSeqRef.current === seq && customText === undefined) {
+        setPrompt("");
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Quick companion failed.");
+      if (mountedRef.current && streamSeqRef.current === seq) {
+        setError(err instanceof Error ? err.message : "Quick companion failed.");
+      }
     } finally {
-      setBusy(false);
+      if (mountedRef.current && streamSeqRef.current === seq) {
+        setBusy(false);
+      }
     }
   };
 
@@ -138,8 +159,20 @@ export function QuickExtensionDrawer({
     "http://127.0.0.1:4010";
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-slate-950/60 backdrop-blur-sm">
-      <div className="flex h-full w-full max-w-md flex-col border-s border-slate-800 bg-slate-950 p-5 shadow-2xl">
+    <div className="fixed inset-0 z-50 flex justify-end">
+      <button
+        type="button"
+        tabIndex={-1}
+        aria-label={t.closeMenu}
+        onClick={onClose}
+        className="absolute inset-0 bg-slate-950/60 backdrop-blur-sm"
+      />
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={t.quickAddonBtn}
+        className="relative z-10 flex h-full w-full max-w-md flex-col border-s border-slate-800 bg-slate-950 p-5 shadow-2xl"
+      >
         <div className="mb-4 flex items-center justify-between border-b border-slate-800 pb-3">
           <div className="flex items-center gap-2.5">
             <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-br from-emerald-400 to-cyan-500 text-slate-950">
@@ -153,6 +186,8 @@ export function QuickExtensionDrawer({
             </div>
           </div>
           <button
+            type="button"
+            aria-label={t.closeMenu}
             onClick={onClose}
             className="rounded-lg border border-slate-800 p-1.5 text-slate-400 hover:bg-slate-900 hover:text-white"
           >

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../../api";
 import type { SkillSummary } from "../../types";
-import { skillDescription, skillTitle } from "../SkillsView";
+import { skillDescription, skillTitle } from "../skillHelpers";
 import { type SlashItem } from "./SlashMenu";
 
 export function useSlashCommands(

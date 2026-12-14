@@ -1,8 +1,10 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, BookOpen, Copy, Pencil, Play, Plus, RefreshCw, Sparkles, Trash2, X } from "lucide-react";
 import { api } from "../api";
 import type { SkillDetail, SkillMode, SkillSavePayload, SkillSummary } from "../types";
 import { Markdown } from "./Markdown";
+import { Modal } from "./Modal";
+import { modeLabel, skillDescription, skillTitle } from "./skillHelpers";
 import { Badge, Button, EmptyState, IconButton, Panel, PanelHeader, Skeleton } from "./ui";
 
 interface SkillsViewProps {
@@ -23,29 +25,6 @@ interface Draft extends SkillSavePayload {
   isNew: boolean;
 }
 
-export function skillTitle(skill: Pick<SkillSummary, "name" | "title_ar">, t: Record<string, string>): string {
-  return t.skillsLocale === "ar" && skill.title_ar ? skill.title_ar : skill.name;
-}
-
-export function skillDescription(skill: Pick<SkillSummary, "description" | "description_ar">, t: Record<string, string>): string {
-  return t.skillsLocale === "ar" && skill.description_ar ? skill.description_ar : skill.description;
-}
-
-export function modeLabel(mode: SkillMode | null | "", t: Record<string, string>): string {
-  switch (mode) {
-    case "workspace":
-      return t.skillsModeWorkspace;
-    case "computer":
-      return t.skillsModeComputer;
-    case "browser":
-      return t.skillsModeBrowser;
-    case "chat":
-      return t.skillsModeChat;
-    default:
-      return t.skillsModeAuto;
-  }
-}
-
 export function SkillsView({ t, workspaceRoot, onUseSkill }: SkillsViewProps) {
   const [skills, setSkills] = useState<SkillSummary[] | null>(null);
   const [loadErrors, setLoadErrors] = useState<Array<{ path: string; error: string }>>([]);
@@ -53,21 +32,37 @@ export function SkillsView({ t, workspaceRoot, onUseSkill }: SkillsViewProps) {
   const [viewing, setViewing] = useState<SkillDetail | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [saving, setSaving] = useState(false);
+  const mountedRef = useRef(true);
+  const refreshSeqRef = useRef(0);
 
-  const refresh = async () => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const refresh = useCallback(async (isCancelled?: () => boolean) => {
+    const seq = ++refreshSeqRef.current;
     try {
       const res = await api.listSkills(workspaceRoot);
+      if (isCancelled?.() || !mountedRef.current || refreshSeqRef.current !== seq) return;
       setSkills(res.skills);
       setLoadErrors(res.errors);
     } catch (err) {
+      if (isCancelled?.() || !mountedRef.current || refreshSeqRef.current !== seq) return;
       setError(err instanceof Error ? err.message : String(err));
       setSkills((prev) => prev ?? []);
     }
-  };
+  }, [workspaceRoot]);
 
   useEffect(() => {
-    void refresh();
-  }, [workspaceRoot]);
+    let cancelled = false;
+    void refresh(() => cancelled);
+    return () => {
+      cancelled = true;
+    };
+  }, [refresh]);
 
   const groups = useMemo(() => {
     const order: Array<SkillSummary["source"]> = ["project", "user", "builtin"];
@@ -241,9 +236,9 @@ export function SkillsView({ t, workspaceRoot, onUseSkill }: SkillsViewProps) {
       </Panel>
 
       {viewing && (
-        <Modal onClose={() => setViewing(null)} closeLabel={t.skillsCancel}>
+        <Modal onClose={() => setViewing(null)} closeLabel={t.skillsCancel} labelledBy="skill-detail-title">
           <div className="flex flex-wrap items-center gap-2 pe-8">
-            <code dir="ltr" className="font-mono text-[15px] font-semibold text-fg">
+            <code id="skill-detail-title" dir="ltr" className="font-mono text-[15px] font-semibold text-fg">
               /{viewing.name}
             </code>
             <span className="text-[13px] text-fg-muted">{skillTitle(viewing, t) !== viewing.name && skillTitle(viewing, t)}</span>
@@ -274,8 +269,8 @@ export function SkillsView({ t, workspaceRoot, onUseSkill }: SkillsViewProps) {
       )}
 
       {draft && (
-        <Modal onClose={() => setDraft(null)} closeLabel={t.skillsCancel} wide>
-          <h2 className="pe-8 text-[15px] font-semibold text-fg">{draft.isNew ? t.skillsNew : `/${draft.name}`}</h2>
+        <Modal onClose={() => setDraft(null)} closeLabel={t.skillsCancel} labelledBy="skill-editor-title" wide>
+          <h2 id="skill-editor-title" className="pe-8 text-[15px] font-semibold text-fg">{draft.isNew ? t.skillsNew : `/${draft.name}`}</h2>
           <div className="mt-4 grid gap-3 sm:grid-cols-2">
             {draft.isNew && (
               <label className="space-y-1.5 text-xs text-fg-muted">
@@ -292,6 +287,7 @@ export function SkillsView({ t, workspaceRoot, onUseSkill }: SkillsViewProps) {
             <label className="space-y-1.5 text-xs text-fg-muted">
               <span>{t.skillsFieldTitleAr}</span>
               <input
+                dir="auto"
                 value={draft.title_ar}
                 onChange={(e) => setDraft({ ...draft, title_ar: e.target.value })}
                 className={FIELD}
@@ -310,6 +306,7 @@ export function SkillsView({ t, workspaceRoot, onUseSkill }: SkillsViewProps) {
             <label className="space-y-1.5 text-xs text-fg-muted sm:col-span-2">
               <span>{t.skillsFieldDescriptionAr}</span>
               <input
+                dir="auto"
                 value={draft.description_ar}
                 onChange={(e) => setDraft({ ...draft, description_ar: e.target.value })}
                 className={FIELD}
@@ -425,41 +422,6 @@ function SkillCard({
             {t.skillsDelete}
           </Button>
         )}
-      </div>
-    </div>
-  );
-}
-
-export function Modal({
-  children,
-  onClose,
-  closeLabel,
-  wide = false,
-}: {
-  children: ReactNode;
-  onClose: () => void;
-  closeLabel: string;
-  wide?: boolean;
-}) {
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
-  return (
-    <div className="fixed inset-0 z-50 grid place-items-center bg-black/60 p-4" onClick={onClose}>
-      <div
-        role="dialog"
-        aria-modal="true"
-        onClick={(e) => e.stopPropagation()}
-        className={`relative max-h-[92vh] w-full overflow-auto rounded-xl border border-line bg-surface p-5 shadow-2xl ${wide ? "max-w-3xl" : "max-w-2xl"}`}
-      >
-        <IconButton label={closeLabel} onClick={onClose} className="absolute end-3 top-3">
-          <X className="h-4 w-4" />
-        </IconButton>
-        {children}
       </div>
     </div>
   );

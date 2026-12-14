@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Check,
   Copy,
@@ -18,9 +18,10 @@ import { Panel, PanelHeader } from "./ui";
 interface WebBridgeViewProps {
   t: Record<string, string>;
   onRefreshAll: () => void;
+  onStatusChange?: (status: BridgeStatusResponse) => void;
 }
 
-export function WebBridgeView({ t, onRefreshAll }: WebBridgeViewProps) {
+export function WebBridgeView({ t, onRefreshAll, onStatusChange }: WebBridgeViewProps) {
   const [status, setStatus] = useState<BridgeStatusResponse | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [customUrl, setCustomUrl] = useState("");
@@ -37,30 +38,45 @@ export function WebBridgeView({ t, onRefreshAll }: WebBridgeViewProps) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const onStatusChangeRef = useRef(onStatusChange);
+  onStatusChangeRef.current = onStatusChange;
+  const selectedAdapterIdRef = useRef(selectedAdapterId);
+  selectedAdapterIdRef.current = selectedAdapterId;
 
-  const loadBridge = async (syncForms = false) => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const loadBridge = useCallback(async (syncForms = false) => {
     try {
       const data = await api.getBridgeStatus();
+      if (!mountedRef.current) return;
       setStatus(data);
+      onStatusChangeRef.current?.(data);
       if (syncForms) {
         setWebhookUrl(data.webhook_url || "");
         setRateLimitMs(data.rate_limit_ms || 1500);
         setSendHistory(Boolean(data.send_history));
         const chosen =
-          data.adapters.find((a) => a.id === selectedAdapterId) || data.adapters[0] || null;
+          data.adapters.find((a) => a.id === selectedAdapterIdRef.current) || data.adapters[0] || null;
         setAdapterForm(chosen);
       }
       setError(null);
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : "Failed to load bridge status");
     }
-  };
+  }, []);
 
   useEffect(() => {
     void loadBridge(true);
     const timer = setInterval(() => void loadBridge(false), 3000);
     return () => clearInterval(timer);
-  }, []);
+  }, [loadBridge]);
 
   const copyText = async (id: string, value: string) => {
     await navigator.clipboard.writeText(value);
@@ -121,6 +137,7 @@ export function WebBridgeView({ t, onRefreshAll }: WebBridgeViewProps) {
         send_history: sendHistory,
       });
       setStatus(next);
+      onStatusChangeRef.current?.(next);
       setWebhookSecret("");
       setSavedNotice(t.saved);
       setTimeout(() => setSavedNotice(null), 1500);
@@ -378,6 +395,18 @@ export function WebBridgeView({ t, onRefreshAll }: WebBridgeViewProps) {
                         {target.status}
                       </span>
                     </div>
+                    {target.last_error && (
+                      <div
+                        dir="auto"
+                        className={`mt-1.5 break-words rounded-lg border px-2 py-1 text-[11px] ${
+                          target.status === "needs_human_action"
+                            ? "border-amber-500/30 bg-amber-500/10 text-amber-200"
+                            : "border-rose-500/30 bg-rose-500/10 text-rose-300"
+                        }`}
+                      >
+                        {target.last_error}
+                      </div>
+                    )}
                   </div>
                   {target.source === "extension" && (
                     <button

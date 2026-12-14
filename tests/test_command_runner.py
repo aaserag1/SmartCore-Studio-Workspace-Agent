@@ -234,8 +234,8 @@ class ComputerTerminalCancelTests(unittest.TestCase):
 
 class CommandRouteTests(unittest.TestCase):
     def setUp(self) -> None:
-        if importlib.util.find_spec("fastapi") is None:
-            self.skipTest("FastAPI is not installed in the validation-only environment")
+        if importlib.util.find_spec("fastapi") is None or importlib.util.find_spec("httpx") is None:
+            self.skipTest("FastAPI and httpx are not installed in the validation-only environment")
 
     def test_output_and_cancel_endpoints(self) -> None:
         from fastapi import FastAPI

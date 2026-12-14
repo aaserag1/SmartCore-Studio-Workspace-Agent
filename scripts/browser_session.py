@@ -7,10 +7,16 @@ from contextlib import aclosing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Mapping
+from urllib.parse import urljoin
 import uuid
 
 from browser_chat import stream_page_chat
-from browser_paths import get_browser_media_dir, get_browser_profile_dir, validate_browser_url
+from browser_paths import (
+    avalidate_agent_browser_url,
+    get_browser_media_dir,
+    get_browser_profile_dir,
+    validate_browser_url,
+)
 
 
 class BrowserSessionManager:
@@ -30,6 +36,8 @@ class BrowserSessionManager:
         self._context: Any = None
         self._page: Any = None
         self._headless: bool = True
+        self._restricted_mode: bool = False
+        self._blocked_nav_error: str = ""
         self._engine_label: str = ""
         self._last_state: dict[str, Any] | None = None
         self._persistent_lock = asyncio.Lock()
@@ -45,7 +53,65 @@ class BrowserSessionManager:
     def _resolved_profile_dir(self) -> Path:
         return self._profile_dir or get_browser_profile_dir()
 
-    async def _ensure_page(self, *, headless: bool | None = None) -> Any:
+    async def _handle_restricted_route(self, route: Any, request: Any) -> None:
+        """Enforce SSRF URL validation on every Playwright request and redirect hop."""
+        cur_url = str(getattr(request, "url", "") or "")
+        is_nav = bool(request.is_navigation_request()) if hasattr(request, "is_navigation_request") else False
+        if cur_url == "about:blank":
+            await route.continue_()
+            return
+        if cur_url.startswith(("data:", "blob:")):
+            if is_nav:
+                self._blocked_nav_error = "Navigation to data:/blob: URLs is blocked in agent mode."
+                await route.abort("accessdenied")
+                return
+            await route.continue_()
+            return
+        if not cur_url.startswith(("http://", "https://")):
+            if is_nav and not self._blocked_nav_error:
+                self._blocked_nav_error = f"Blocked non-HTTP(S) navigation URL {cur_url!r}."
+            await route.abort("accessdenied")
+            return
+
+        method = str(getattr(request, "method", "GET") or "GET")
+        post_data = getattr(request, "post_data_buffer", None)
+        for hop in range(6):
+            try:
+                await avalidate_agent_browser_url(cur_url)
+            except ValueError as exc:
+                if is_nav and not self._blocked_nav_error:
+                    self._blocked_nav_error = str(exc)
+                await route.abort("accessdenied")
+                return
+
+            try:
+                resp = await route.fetch(url=cur_url, method=method, post_data=post_data, max_redirects=0)
+            except Exception:
+                await route.abort("failed")
+                return
+
+            if resp.status in (301, 302, 303, 307, 308):
+                loc = (resp.headers.get("location") or "").strip()
+                if not loc or hop >= 5:
+                    if is_nav and not self._blocked_nav_error:
+                        self._blocked_nav_error = "Blocked unsafe or excessive browser redirect."
+                    await route.abort("accessdenied")
+                    return
+                cur_url = urljoin(cur_url, loc)
+                if resp.status in (301, 302, 303):
+                    method = "GET"
+                    post_data = None
+                continue
+
+            await route.fulfill(response=resp)
+            return
+
+    async def _ensure_page(
+        self,
+        *,
+        headless: bool | None = None,
+        restrict_agent_urls: bool = False,
+    ) -> Any:
         try:
             from playwright.async_api import async_playwright
         except ImportError as exc:
@@ -54,7 +120,8 @@ class BrowserSessionManager:
             ) from exc
 
         desired_headless = self._headless if headless is None else headless
-        if self._page is not None and self._headless == desired_headless:
+        mode_matches = self._restricted_mode == restrict_agent_urls
+        if self._page is not None and self._headless == desired_headless and mode_matches:
             try:
                 if not self._page.is_closed():
                     return self._page
@@ -62,7 +129,10 @@ class BrowserSessionManager:
                 pass
 
         await self.close(include_persistent=False)
+        if not mode_matches:
+            self._last_state = None
         self._headless = desired_headless
+        self._restricted_mode = restrict_agent_urls
         self._pw = await async_playwright().start()
 
         launch_errors: list[str] = []
@@ -86,9 +156,12 @@ class BrowserSessionManager:
                 + " | ".join(launch_errors)
             )
 
-        self._context = await self._browser.new_context(
-            viewport={"width": 1280, "height": 800}
-        )
+        context_kwargs: dict[str, Any] = {"viewport": {"width": 1280, "height": 800}}
+        if restrict_agent_urls:
+            context_kwargs["service_workers"] = "block"
+        self._context = await self._browser.new_context(**context_kwargs)
+        if restrict_agent_urls:
+            await self._context.route("**/*", self._handle_restricted_route)
         self._page = await self._context.new_page()
         self._page.set_default_timeout(15000)
         return self._page
@@ -145,7 +218,20 @@ class BrowserSessionManager:
         self._last_state = state
         return state
 
-    def status(self) -> dict[str, Any]:
+    def status(self, *, restrict_agent_urls: bool = False) -> dict[str, Any]:
+        if restrict_agent_urls and not self._restricted_mode:
+            return {
+                "active": False,
+                "engine": self._engine_label,
+                "headless": self._headless,
+                "url": "",
+                "title": "",
+                "text_excerpt": "",
+                "links": [],
+                "inputs": [],
+                "screenshot_file": "",
+                "screenshot_url": "",
+            }
         active = self._page is not None and not self._page.is_closed()
         if self._last_state:
             return {**self._last_state, "active": active}
@@ -162,45 +248,118 @@ class BrowserSessionManager:
             "screenshot_url": "",
         }
 
-    async def navigate(self, url: str, *, headless: bool | None = None) -> dict[str, Any]:
-        safe_url = validate_browser_url(url)
-        async with self._lock:
-            page = await self._ensure_page(headless=headless)
-            await page.goto(safe_url, wait_until="domcontentloaded", timeout=25000)
+    async def _ensure_restricted_active(self) -> None:
+        if not self._restricted_mode or self._page is None or self._page.is_closed():
+            raise ValueError("No active public agent page. Call browser_open/navigate first.")
+        if not self._page.url:
+            raise ValueError("Active browser page URL is missing.")
+        await avalidate_agent_browser_url(self._page.url)
+
+    async def _finalize_action(
+        self,
+        page: Any,
+        *,
+        restrict_agent_urls: bool,
+        load_state: str | None = None,
+        timeout: int = 5000,
+    ) -> dict[str, Any]:
+        if load_state:
             try:
-                await page.wait_for_load_state("networkidle", timeout=3000)
+                await page.wait_for_load_state(load_state, timeout=timeout)
             except Exception:
                 pass
-            return await self._capture_state(page)
+        if restrict_agent_urls:
+            if self._blocked_nav_error:
+                self._last_state = None
+                raise ValueError(self._blocked_nav_error)
+            if not page.url:
+                self._last_state = None
+                raise ValueError("Browser page URL missing after action.")
+            try:
+                await avalidate_agent_browser_url(page.url)
+            except ValueError:
+                self._last_state = None
+                raise
+        return await self._capture_state(page)
 
-    async def click(self, selector: str) -> dict[str, Any]:
+    async def navigate(
+        self,
+        url: str,
+        *,
+        headless: bool | None = None,
+        restrict_agent_urls: bool = False,
+    ) -> dict[str, Any]:
+        safe_url = (
+            await avalidate_agent_browser_url(url)
+            if restrict_agent_urls
+            else validate_browser_url(url)
+        )
+        async with self._lock:
+            self._blocked_nav_error = ""
+            page = await self._ensure_page(headless=headless, restrict_agent_urls=restrict_agent_urls)
+            try:
+                await page.goto(safe_url, wait_until="domcontentloaded", timeout=25000)
+            except Exception as exc:
+                if restrict_agent_urls and self._blocked_nav_error:
+                    self._last_state = None
+                    raise ValueError(self._blocked_nav_error) from exc
+                raise
+            return await self._finalize_action(
+                page, restrict_agent_urls=restrict_agent_urls, load_state="networkidle", timeout=3000,
+            )
+
+    async def click(self, selector: str, *, restrict_agent_urls: bool = False) -> dict[str, Any]:
         target = selector.strip()
         if not target:
             raise ValueError("Selector cannot be empty.")
         async with self._lock:
-            page = await self._ensure_page()
-            await page.locator(target).first.click(timeout=10000)
+            if restrict_agent_urls:
+                await self._ensure_restricted_active()
+            self._blocked_nav_error = ""
+            page = await self._ensure_page(restrict_agent_urls=restrict_agent_urls)
             try:
-                await page.wait_for_load_state("domcontentloaded", timeout=5000)
-            except Exception:
-                pass
-            return await self._capture_state(page)
+                await page.locator(target).first.click(timeout=10000)
+            except Exception as exc:
+                if restrict_agent_urls and self._blocked_nav_error:
+                    self._last_state = None
+                    raise ValueError(self._blocked_nav_error) from exc
+                raise
+            return await self._finalize_action(
+                page, restrict_agent_urls=restrict_agent_urls, load_state="domcontentloaded", timeout=5000,
+            )
 
-    async def fill(self, selector: str, value: str, *, submit: bool = False) -> dict[str, Any]:
+    async def fill(
+        self,
+        selector: str,
+        value: str,
+        *,
+        submit: bool = False,
+        restrict_agent_urls: bool = False,
+    ) -> dict[str, Any]:
         target = selector.strip()
         if not target:
             raise ValueError("Selector cannot be empty.")
         async with self._lock:
-            page = await self._ensure_page()
+            if restrict_agent_urls:
+                await self._ensure_restricted_active()
+            self._blocked_nav_error = ""
+            page = await self._ensure_page(restrict_agent_urls=restrict_agent_urls)
             locator = page.locator(target).first
-            await locator.fill(value, timeout=10000)
-            if submit:
-                await locator.press("Enter")
-                try:
-                    await page.wait_for_load_state("domcontentloaded", timeout=5000)
-                except Exception:
-                    pass
-            return await self._capture_state(page)
+            try:
+                await locator.fill(value, timeout=10000)
+                if submit:
+                    await locator.press("Enter")
+            except Exception as exc:
+                if restrict_agent_urls and self._blocked_nav_error:
+                    self._last_state = None
+                    raise ValueError(self._blocked_nav_error) from exc
+                raise
+            return await self._finalize_action(
+                page,
+                restrict_agent_urls=restrict_agent_urls,
+                load_state="domcontentloaded" if submit else None,
+                timeout=5000,
+            )
 
     async def screenshot(self, *, headless: bool | None = None) -> dict[str, Any]:
         async with self._lock:

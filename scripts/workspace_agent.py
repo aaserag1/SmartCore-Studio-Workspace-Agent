@@ -7,18 +7,29 @@ import json
 from pathlib import Path
 import re
 import sys
-import time
 from typing import Any, AsyncIterator, Callable
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from skills import SkillRegistry, skills_catalog_prompt, use_skill_observation  # noqa: E402
-from mcp_agent import McpTurnContext, mcp_observation_message, run_mcp_decision  # noqa: E402
+from agent_loop import (  # noqa: E402
+    AgentTurnState,
+    describe_browser_tools_prompt,
+    emit_mcp_notes,
+    final_step_nudge,
+    invoke_llm_step,
+    propose_action_turn,
+    run_browser_research_step,
+    run_mcp_step,
+    run_skill_step,
+    run_workspace_read_step,
+)
+from skills import SkillRegistry, skills_catalog_prompt  # noqa: E402
+from mcp_agent import McpTurnContext  # noqa: E402
 from agent_protocol import (  # noqa: E402
-    TOOL_JSON_FORMAT_RULE, ChatInputMessage, WORKSPACE_EDIT_TOOLS, WORKSPACE_READ_TOOLS, describe_tools,
-    parse_tool_json,
+    TOOL_JSON_FORMAT_RULE, ChatInputMessage, WORKSPACE_EDIT_TOOLS, WORKSPACE_READ_TOOLS,
+    describe_tools, parse_tool_json,
 )
 
 from workspace_actions import (  # noqa: E402
@@ -39,9 +50,10 @@ __all__ = [
 ]
 
 
-def _parse_workspace_tool_json(raw_text: str) -> dict[str, Any]:
+def _parse_workspace_tool_json(raw_text: str, *, extra_allowed: tuple[str, ...] = ()) -> dict[str, Any]:
     return parse_tool_json(
-        raw_text, allowed=(*WORKSPACE_READ_TOOLS, *WORKSPACE_EDIT_TOOLS, "run_command", "use_skill", "mcp", "done")
+        raw_text,
+        allowed=(*WORKSPACE_READ_TOOLS, *WORKSPACE_EDIT_TOOLS, "run_command", "use_skill", "mcp", *extra_allowed, "done"),
     )
 
 
@@ -80,9 +92,15 @@ async def run_workspace_chat_turn(
     skill_registry: SkillRegistry | None = None,
     mcp: McpTurnContext | None = None,
     compact: bool = False,
+    browser_manager: Any = None,
+    use_browser: bool = False,
 ) -> AsyncIterator[dict[str, Any]]:
     """Run a bounded read/search workspace tool loop, pausing for approval on edits/commands."""
-    started = time.perf_counter()
+    state = AgentTurnState(
+        default_provider="workspace_agent",
+        default_key_label=workspace_root.name,
+        extra_meta={"workspace_root": str(workspace_root)},
+    )
     yield {"type": "workspace_status", "phase": "scan", "step": 0}
     user_latest = history[-1]["content"] if history else ""
     mentioned = await asyncio.to_thread(_extract_mentioned_files, workspace_root, user_latest, compact=compact)
@@ -92,9 +110,11 @@ async def run_workspace_chat_turn(
     )
 
     skill_catalog = skill_registry.catalog(workspace_root) if skill_registry else []
+    browser_tools, browser_prompt = describe_browser_tools_prompt(browser_manager, use_browser=use_browser)
     tools_desc = "Available read tools:\n" + describe_tools(
         *WORKSPACE_READ_TOOLS, *(("use_skill",) if skill_catalog else ())
     )
+    tools_desc += browser_prompt
     if allow_mutations:
         tools_desc += (
             "\nMutating tools (each requires a separate approval):\n" + describe_tools(*WORKSPACE_EDIT_TOOLS, "run_command")
@@ -144,182 +164,94 @@ async def run_workspace_chat_turn(
         },
     ]
 
-    tool_trace: list[dict[str, Any]] = []
-    pending_actions: list[dict[str, Any]] = []
-    last_meta: dict[str, Any] = {
-        "model_used": "",
-        "provider": "workspace_agent",
-        "key_label": workspace_root.name,
-        "is_fallback": False,
-    }
-    sent_meta = False
     initial_count = len(context_messages)
-    seen_reads: set[tuple] = set()
     if compact:
         max_steps = min(max_steps, 6)
 
-    for note in mcp.notes if mcp else ():
-        entry = {"step": 0, "tool": "mcp", "summary": note}
-        tool_trace.append(entry)
-        yield {"type": "tool_log", **entry}
+    for ev in emit_mcp_notes(mcp, state):
+        yield ev
 
     for step in range(1, max_steps + 1):
-        if step == max_steps and tool_trace:
-            context_messages.append(
-                {
-                    "role": "user",
-                    "content": "Final step reached: do NOT call another read tool. Either propose a mutating action (`edit_file`/`write_file`/`run_command`) or return `done` summarizing your findings now.",
-                }
-            )
-        step_reply = ""
-        step_error = ""
+        final_step_nudge(
+            context_messages,
+            step=step,
+            max_steps=max_steps,
+            state=state,
+            allow_mutations=allow_mutations,
+            mutation_hint="`edit_file`/`write_file`/`run_command`",
+        )
         yield {"type": "workspace_status", "phase": "model", "step": step}
-        prompt_messages = context_messages
-        if compact and len(context_messages) > initial_count + 4:
-            prompt_messages = context_messages[:initial_count] + context_messages[-4:]
-        async for ev in llm_runner(prompt_messages):
-            if ev["type"] == "meta":
-                last_meta = {
-                    "model_used": str(ev.get("model_used") or ""),
-                    "provider": str(ev.get("provider") or "workspace_agent"),
-                    "key_label": str(ev.get("key_label") or workspace_root.name),
-                    "is_fallback": bool(ev.get("is_fallback", False)),
-                }
-                if not sent_meta:
-                    sent_meta = True
-                    yield {"type": "meta", **last_meta}
-            elif ev["type"] == "done":
-                step_reply = str(ev.get("content") or "")
-            elif ev["type"] == "error":
-                step_error = str(ev.get("message") or "Model error.")
+        async for ev in invoke_llm_step(
+            llm_runner, context_messages, state, compact=compact, initial_count=initial_count,
+        ):
+            yield ev
 
-        if step_error:
-            yield {"type": "error", "message": step_error}
+        if state.step_error:
+            yield {"type": "error", "message": state.step_error}
             return
 
-        decision = _parse_workspace_tool_json(step_reply)
+        step_reply = state.step_reply
+        decision = _parse_workspace_tool_json(step_reply, extra_allowed=browser_tools)
         tool = str(decision.get("tool", "done")).strip().lower()
+
         if tool in WORKSPACE_READ_TOOLS:
-            fields = {"list_files": ("path",), "search_text": ("query",), "read_file": ("path", "start_line", "end_line")}
-            signature = (tool, *(str(decision.get(field) or "").strip() for field in fields[tool]))
-            if signature in seen_reads:
-                context_messages.append({"role": "assistant", "content": step_reply})
-                context_messages.append({
-                    "role": "user",
-                    "content": "You already requested this exact read. Use the results, choose a narrower or different read, or answer now.",
-                })
-                continue
-            seen_reads.add(signature)
-            yield {"type": "workspace_status", "phase": "read", "step": step}
-
-        if tool == "list_files":
-            rel = str(decision.get("path") or ".")
-            try:
-                res = await asyncio.to_thread(
-                    list_workspace_tree, workspace_root, subpath=rel,
-                    max_entries=48 if compact else 160, max_depth=2 if compact else 4,
-                )
-                summary = f"Listed `{rel}` ({len(res['entries'])} entries)"
-                obs_json = json.dumps({
-                    "entries": [item["path"] for item in res["entries"]] if compact else res["entries"][:100],
-                    "truncated": res["truncated"] or len(res["entries"]) > 100,
-                }, ensure_ascii=False)
-            except Exception as exc:
-                summary = f"list_files `{rel}` error: {exc}"
-                obs_json = json.dumps({"error": str(exc)})
-            entry = {"step": step, "tool": "list_files", "summary": summary}
-            tool_trace.append(entry)
-            yield {"type": "tool_log", **entry}
-            context_messages.append({"role": "assistant", "content": step_reply})
-            context_messages.append({"role": "user", "content": f"Tool result (list_files):\n{obs_json}"})
-            continue
-
-        if tool == "search_text":
-            q = str(decision.get("query") or "").strip()
-            try:
-                res = await asyncio.to_thread(
-                    search_workspace_text, workspace_root, q,
-                    max_matches=8 if compact else 30, max_examined=700 if compact else 2000,
-                )
-                summary = f"Searched `{q}` ({len(res['matches'])} matches)"
-                obs_json = json.dumps(res, ensure_ascii=False)
-            except Exception as exc:
-                summary = f"search_text `{q}` error: {exc}"
-                obs_json = json.dumps({"error": str(exc)})
-            entry = {"step": step, "tool": "search_text", "summary": summary}
-            tool_trace.append(entry)
-            yield {"type": "tool_log", **entry}
-            context_messages.append({"role": "assistant", "content": step_reply})
-            context_messages.append({"role": "user", "content": f"Tool result (search_text):\n{obs_json}"})
+            async for ev in run_workspace_read_step(
+                tool=tool,
+                decision=decision,
+                workspace_root=workspace_root,
+                step=step,
+                step_reply=step_reply,
+                context_messages=context_messages,
+                state=state,
+                compact=compact,
+                emit_status=True,
+            ):
+                yield ev
             continue
 
         if tool == "use_skill" and skill_catalog:
-            summary, observation = use_skill_observation(skill_registry, str(decision.get("name") or ""), workspace_root)
-            entry = {"step": step, "tool": "use_skill", "summary": summary}
-            tool_trace.append(entry)
-            yield {"type": "tool_log", **entry}
-            context_messages.append({"role": "assistant", "content": step_reply})
-            context_messages.append({"role": "user", "content": f"Tool result (use_skill):\n{observation}"})
+            for ev in run_skill_step(
+                skill_registry=skill_registry,
+                decision=decision,
+                workspace_root=workspace_root,
+                step=step,
+                step_reply=step_reply,
+                context_messages=context_messages,
+                state=state,
+            ):
+                yield ev
             continue
 
         if tool == "mcp":
-            if mcp is None or not mcp.active:
-                context_messages.append({"role": "assistant", "content": step_reply})
-                context_messages.append({"role": "user", "content": "Tool error (mcp): no MCP servers are connected to this chat."})
-                continue
-            outcome = await run_mcp_decision(
-                mcp, decision, conversation_id=conversation_id,
-                allow_mutations=allow_mutations, workspace_root=str(workspace_root),
+            events, should_return = await run_mcp_step(
+                mcp=mcp,
+                decision=decision,
+                conversation_id=conversation_id,
+                allow_mutations=allow_mutations,
+                workspace_root=workspace_root,
+                step=step,
+                step_reply=step_reply,
+                context_messages=context_messages,
+                state=state,
             )
-            entry = {"step": step, "tool": "mcp", "summary": outcome.summary}
-            tool_trace.append(entry)
-            yield {"type": "tool_log", **entry}
-            if outcome.kind == "pending" and outcome.action is not None:
-                action = outcome.action
-                pending_actions.append(action)
-                yield {"type": "pending_action", "action": action}
-                answer = (f"{action['reason']}\n\n" if action["reason"] else "") + (
-                    f"Proposed MCP tool `{action['args']['server']} › {action['args']['name']}`. "
-                    "Review the arguments below and click **Approve** to run it."
-                )
-                yield {"type": "delta", "content": answer}
-                yield {
-                    "type": "done",
-                    "content": answer,
-                    **last_meta,
-                    "latency_ms": 0.0,
-                    "total_tokens": 0,
-                    "meta": {
-                        "workspace_root": str(workspace_root),
-                        "tool_trace": tool_trace,
-                        "pending_actions": pending_actions,
-                    },
-                }
+            for ev in events:
+                yield ev
+            if should_return:
                 return
-            context_messages.append({"role": "assistant", "content": step_reply})
-            context_messages.append(mcp_observation_message(outcome, decision))
             continue
 
-        if tool == "read_file":
-            rel = str(decision.get("path") or "")
-            try:
-                # Inside the try: model-supplied values like "ten" must not abort the stream.
-                s_line = int(decision.get("start_line") or 1)
-                e_line = int(decision.get("end_line") or 360)
-                res = await asyncio.to_thread(
-                    read_workspace_file, workspace_root, rel, start_line=s_line, end_line=e_line,
-                    max_chars=2400 if compact else 16000, max_scan_bytes=1024 * 1024,
-                )
-                summary = f"Read `{res['path']}` (L{res['start_line']}-L{res['end_line']})"
-                obs_json = json.dumps(res, ensure_ascii=False)
-            except Exception as exc:
-                summary = f"read_file `{rel}` error: {exc}"
-                obs_json = json.dumps({"error": str(exc)})
-            entry = {"step": step, "tool": "read_file", "summary": summary}
-            tool_trace.append(entry)
-            yield {"type": "tool_log", **entry}
-            context_messages.append({"role": "assistant", "content": step_reply})
-            context_messages.append({"role": "user", "content": f"Tool result (read_file):\n{obs_json}"})
+        if use_browser and tool in browser_tools:
+            for ev in await run_browser_research_step(
+                tool=tool,
+                decision=decision,
+                browser_manager=browser_manager,
+                step=step,
+                step_reply=step_reply,
+                context_messages=context_messages,
+                state=state,
+                compact=compact,
+            ):
+                yield ev
             continue
 
         if tool in ("write_file", "edit_file", "run_command"):
@@ -328,14 +260,7 @@ async def run_workspace_chat_turn(
                     f"Model requested mutating tool `{tool}`, which is blocked because this chat is in Read-Only mode."
                 )
                 yield {"type": "delta", "content": msg}
-                yield {
-                    "type": "done",
-                    "content": msg,
-                    **last_meta,
-                    "latency_ms": 0.0,
-                    "total_tokens": 0,
-                    "meta": {"workspace_root": str(workspace_root), "tool_trace": tool_trace, "pending_actions": []},
-                }
+                yield state.done_event(msg, include_pending=False)
                 return
 
             try:
@@ -346,31 +271,18 @@ async def run_workspace_chat_turn(
                     args={k: v for k, v in decision.items() if k not in ("tool", "reason")},
                     reason=str(decision.get("reason") or ""),
                 )
-                pending_actions.append(action)
-                entry = {
-                    "step": step,
-                    "tool": tool,
-                    "summary": f"Proposed `{tool}` (awaiting user approval)",
-                }
-                tool_trace.append(entry)
-                yield {"type": "tool_log", **entry}
-                yield {"type": "pending_action", "action": action}
                 answer = (
                     f"{action['reason']}\n\n" if action["reason"] else ""
                 ) + f"Proposed `{tool}` inside `{workspace_root.name}`. Review the preview below and click **Approve** to execute."
-                yield {"type": "delta", "content": answer}
-                yield {
-                    "type": "done",
-                    "content": answer,
-                    **last_meta,
-                    "latency_ms": 0.0,
-                    "total_tokens": 0,
-                    "meta": {
-                        "workspace_root": str(workspace_root),
-                        "tool_trace": tool_trace,
-                        "pending_actions": pending_actions,
-                    },
-                }
+                for ev in propose_action_turn(
+                    state,
+                    step=step,
+                    tool=tool,
+                    action=action,
+                    summary=f"Proposed `{tool}` (awaiting user approval)",
+                    message=answer,
+                ):
+                    yield ev
                 return
             except Exception as exc:
                 context_messages.append({"role": "assistant", "content": step_reply})
@@ -381,35 +293,13 @@ async def run_workspace_chat_turn(
 
         final_answer = str(decision.get("answer") or step_reply).strip()
         yield {"type": "delta", "content": final_answer}
-        yield {
-            "type": "done",
-            "content": final_answer,
-            **last_meta,
-            "latency_ms": (time.perf_counter() - started) * 1000,
-            "total_tokens": 0,
-            "meta": {
-                "workspace_root": str(workspace_root),
-                "tool_trace": tool_trace,
-                "pending_actions": pending_actions,
-            },
-        }
+        yield state.done_event(final_answer)
         return
 
     fallback_summary = (
-        f"فحصت {len(tool_trace)} خطوة في `{workspace_root.name}` ووصلت لحد القراءة. حدّد الملف أو المجلد اللي تحب أكمل فيه."
+        f"فحصت {len(state.tool_trace)} خطوة في `{workspace_root.name}` ووصلت لحد القراءة. حدّد الملف أو المجلد اللي تحب أكمل فيه."
         if re.search("[\u0600-\u06ff]", user_latest)
-        else f"Reached the read limit after {len(tool_trace)} steps in `{workspace_root.name}`. Ask about a specific file or directory."
+        else f"Reached the read limit after {len(state.tool_trace)} steps in `{workspace_root.name}`. Ask about a specific file or directory."
     )
     yield {"type": "delta", "content": fallback_summary}
-    yield {
-        "type": "done",
-        "content": fallback_summary,
-        **last_meta,
-        "latency_ms": (time.perf_counter() - started) * 1000,
-        "total_tokens": 0,
-        "meta": {
-            "workspace_root": str(workspace_root),
-            "tool_trace": tool_trace,
-            "pending_actions": pending_actions,
-        },
-    }
+    yield state.done_event(fallback_summary)

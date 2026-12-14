@@ -41,6 +41,83 @@ jobs:
       - name: Run tests
         run: python -m unittest discover -s tests -v
 
+  studio-tests:
+    name: Studio API, MCP, FreeEngine & Skills tests (Python 3.12)
+    runs-on: luxor-ubuntu-medium-4c-8g
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install Studio dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Verify required runtime packages
+        run: python -c "import fastapi, httpx, mcp, litellm, yaml; from fastapi.testclient import TestClient"
+
+      - name: Run full test suite and enforce non-Playwright execution
+        run: |
+          python - <<'PY'
+          import sys
+          import unittest
+
+          def iter_tests(suite):
+              for item in suite:
+                  if isinstance(item, unittest.TestSuite):
+                      yield from iter_tests(item)
+                  else:
+                      yield item
+
+          suite = unittest.defaultTestLoader.discover("tests")
+          discovered = [test.id() for test in iter_tests(suite)]
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.wasSuccessful() or result.testsRun == 0:
+              sys.exit(1)
+
+          skipped = {test.id(): reason for test, reason in result.skipped}
+          unexpected_skips = [
+              (test_id, reason)
+              for test_id, reason in skipped.items()
+              if "playwright" not in test_id.lower() or "playwright" not in reason.lower()
+          ]
+          if unexpected_skips:
+              print("Unexpected non-Playwright test skips:", file=sys.stderr)
+              for test_id, reason in unexpected_skips:
+                  print(f"  - {test_id}: {reason}", file=sys.stderr)
+              sys.exit(1)
+
+          executed = [test_id for test_id in discovered if test_id not in skipped]
+          required_prefixes = (
+              "test_studio_api.StudioApiTests.",
+              "test_mcp.McpLiveTests.",
+              "test_mcp.McpApiTests.",
+              "test_free_engine.FreeTests.",
+              "test_free_engine.FreeApiTests.",
+              "test_skills.ChatRouteSkillTests.",
+              "test_command_runner.CommandRouteTests.",
+              "test_key_health.KeyHealthTests.",
+              "test_config.ConfigValidationTests.",
+              "test_phase2.MediaStudioTests.",
+              "test_phase3.StudioApiWebBridgeTests.",
+              "test_phase4.StudioApiWorkspaceAndExtensionZipTests.",
+              "test_phase5.StudioApiComputerUseTests.",
+          )
+          missing = [
+              prefix for prefix in required_prefixes
+              if not any(test_id.startswith(prefix) for test_id in executed)
+          ]
+          if missing:
+              print("Required non-Playwright suites did not execute:", missing, file=sys.stderr)
+              sys.exit(1)
+          print(f"Executed {len(executed)} tests cleanly ({len(skipped)} Playwright-only skips).")
+          PY
+
   frontend:
     name: Frontend and extension validation
     runs-on: luxor-ubuntu-medium-4c-8g

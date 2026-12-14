@@ -1,6 +1,6 @@
 import type { McpTransport } from "../../types";
 import { Button } from "../ui";
-import { Modal } from "../SkillsView";
+import { Modal } from "../Modal";
 import type { Draft } from "./serverDraft";
 import { LaunchPreview } from "./LaunchPreview";
 import { FIELD } from "./styles";
@@ -21,8 +21,8 @@ export function ServerEditor({
     (draft.type === "stdio" ? draft.command.trim() !== "" : /^https?:\/\/\S+$/i.test(draft.url.trim()));
 
   return (
-    <Modal onClose={() => setDraft(null)} closeLabel={t.mcpCancel} wide>
-      <h3 className="mb-4 pe-8 text-[15px] font-semibold text-fg">
+    <Modal onClose={() => setDraft(null)} closeLabel={t.mcpCancel} labelledBy="mcp-server-editor-title" wide>
+      <h3 id="mcp-server-editor-title" className="mb-4 pe-8 text-[15px] font-semibold text-fg">
         {draft.previousName ? `${t.mcpEdit}: ${draft.previousName}` : t.mcpAddServer}
       </h3>
       <div className="grid gap-3 sm:grid-cols-2">

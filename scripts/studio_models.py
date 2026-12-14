@@ -131,6 +131,7 @@ class BridgeAdapterBody(BaseModel):
     send_selectors: list[str] = Field(default_factory=list)
     response_selectors: list[str] = Field(default_factory=list)
     stop_selectors: list[str] = Field(default_factory=list)
+    error_selectors: list[str] | None = None
     attachment_input_selectors: list[str] | None = None
     attachment_button_selectors: list[str] | None = None
     attachment_ready_selectors: list[str] | None = None
