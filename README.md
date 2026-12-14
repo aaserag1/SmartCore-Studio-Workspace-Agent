@@ -10,11 +10,11 @@
 
 Run the installer and open **SmartCore Studio** from Start. To upgrade, quit Studio from the system tray and run the installer in the existing installation location. Studio keeps conversations and settings in its user data folder. The installer includes the desktop app, local backend, and browser extension files.
 
-**New in v2.0.1**
+**New in v2.0.2**
 
-- The ChatGPT bridge tracks replies by conversation turn and waits for complete JSON tool calls. Repeated file requests and consecutive tool steps work even when ChatGPT reuses the visible message list.
-- Bridge reply detection is more reliable in DeepSeek. Auto selects the active paired tab and can use the generic adapter on compatible sites.
-- Folder scans and text searches run without blocking the chat. Studio shows scan, read and model progress, and sends a smaller context to local Qwen.
+- Modular backend & composable SSRF-hardened agents: extracted `chat_store.py`, `chat_targets.py`, `agent_loop.py`, `bridge_diagnostics.py`, and `bridge_transports.py`; browser research tools (`web_fetch`, `browser_open`) now compose with Workspace, Computer Use, Skills, and MCP tools inside isolated Playwright sessions with pinned-IP DNS-rebinding guards.
+- Code-split Vite UI & visibility-aware polling: lazy route views, shared LIFO `Modal`/`useEscapeLayer`, modular layout/chat hooks (`components/layout/`, `components/chat/`), and main JS bundle entry trimmed below 100 kB.
+- Web Bridge diagnostics & full CI coverage: added adapter `error_selectors`, bounded `[diag: ...]` error telemetry, Streamable HTTP MCP tests, frontend unit/DOM tests (`Vitest`), Node extension JS tests, and zero-skip Playwright Chromium CI (`tests/check_chat_ui.py`).
 
 If you loaded the browser extension from a folder, reload SmartCore Companion from the browser’s extensions page after updating its files, then refresh the linked chat tab.
 
@@ -261,7 +261,8 @@ Local runtime state (settings, conversations, metrics, media metadata, bridge/wo
 ├── app/                  # Studio web UI (React + TypeScript + Vite, Arabic RTL / English LTR)
 │   └── src/
 │       ├── components/   # Dashboard, Chat, Key Vault, Browser, Computer Use, Media, …
-│       │   ├── chat/     # Messages, history, approvals, model routing and commands
+│       │   ├── chat/     # Session hook, messages, history, approvals, routing and commands
+│       │   ├── layout/   # Controller hook, sidebar navigation and command palette
 │       │   └── mcp/      # Server editor, launch preview and tool controls
 │       ├── api.ts        # HTTP API client for the Studio backend
 │       └── i18n.ts       # Arabic/English strings
@@ -289,10 +290,16 @@ Local runtime state (settings, conversations, metrics, media metadata, bridge/wo
 │   ├── computer_desktop.py   # Screenshots, mouse and keyboard
 │   ├── computer_paths.py     # OS path checks
 │   ├── computer_system.py    # System info, processes and directory listings
+│   ├── chat_engine.py    # Multi-provider chat streaming orchestrator
+│   ├── chat_store.py     # SQLite conversation history and metadata persistence
+│   ├── chat_targets.py   # Model target resolution and catalog discovery
+│   ├── agent_loop.py     # Shared composable agent loop and browser research step
 │   ├── web_bridge.py         # Extension and Playwright chat sessions
 │   ├── bridge_adapters.py    # Website selectors and sign-in detection
 │   ├── bridge_config.py      # Pairing and bridge settings
+│   ├── bridge_diagnostics.py # Bounded diagnostic sanitization and formatting
 │   ├── bridge_prompt.py      # Conversation context and screenshots
+│   ├── bridge_transports.py  # WebSocket extension, Playwright and webhook transports
 │   ├── media_studio.py   # Image/Video Studio (BYOK)
 │   ├── presets.py        # Routing presets (default / free-tier / coding)
 │   ├── check_config.py   # Config validation
@@ -313,7 +320,9 @@ Local runtime state (settings, conversations, metrics, media metadata, bridge/wo
 python -m pip install -r requirements-dev.txt
 python -m unittest discover -s tests -v
 python scripts/check_config.py config.yaml --check-versions
-cd app && npm run build
+cd app && npm test && npm run build
+cd .. && node --test tests/test_extension_js.mjs
+python tests/check_chat_ui.py
 ```
 
 ## Security notes

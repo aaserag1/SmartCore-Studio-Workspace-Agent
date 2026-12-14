@@ -163,7 +163,7 @@ def create_app(
     atexit.register(gateway.stop)
     atexit.register(local_runtime.close)
 
-    app = FastAPI(title="SmartCore Studio API", version="2.0.1", lifespan=lifespan)
+    app = FastAPI(title="SmartCore Studio API", version="2.0.2", lifespan=lifespan)
     studio_api_token = secrets.token_urlsafe(32)
     studio_port = _current_studio_port()
     local_ui_origin_re = re.compile(
