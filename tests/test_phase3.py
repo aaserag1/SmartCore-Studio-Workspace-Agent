@@ -245,9 +245,10 @@ class WebBridgeUnitTests(unittest.TestCase):
             self.assertEqual(saved_err["err_aware"]["error_selectors"], [".toast-error", "[role='alert']"])
             reloaded = BridgeConfigStore(Path(tmp) / "bridge_config.json").get_adapters()
             self.assertEqual(reloaded["err_aware"]["error_selectors"], [".toast-error", "[role='alert']"])
-            body = BridgeAdapterBody(id="err_aware", error_selectors=[".banner-err"])
-            self.assertEqual(body.error_selectors, [".banner-err"])
-            self.assertIsNone(BridgeAdapterBody(id="err_aware").error_selectors)
+            if importlib.util.find_spec("pydantic") is not None:
+                body = BridgeAdapterBody(id="err_aware", error_selectors=[".banner-err"])
+                self.assertEqual(body.error_selectors, [".banner-err"])
+                self.assertIsNone(BridgeAdapterBody(id="err_aware").error_selectors)
 
     def test_register_tabs_auto_corrects_stale_adapter_unless_manual(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
