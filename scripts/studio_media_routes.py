@@ -81,8 +81,9 @@ def create_media_router(
             raise HTTPException(status_code=404, detail="Unknown media folder.")
         if Path(filename).name != filename or filename in ("", ".", ".."):
             raise HTTPException(status_code=400, detail="Invalid filename.")
-        target = media_root / folder / filename
-        if not target.is_file():
+        folder_root = (media_root / folder).resolve()
+        target = (folder_root / filename).resolve()
+        if not target.is_relative_to(folder_root) or not target.is_file():
             raise HTTPException(status_code=404, detail="Media file not found.")
         return FileResponse(target)
 

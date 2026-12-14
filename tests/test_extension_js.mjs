@@ -515,3 +515,534 @@ test("bridge_content strips code chrome, extracts complete tool JSON, enforces a
   assert.equal(done.content, rawJson);
   assert.deepEqual(JSON.parse(done.content), { tool: "read_file", path: "src\\app.ts" });
 });
+
+const BACKGROUND_SCRIPT_PATH = path.resolve(__dirname, "..", "extension", "background.js");
+const SIDEPANEL_SCRIPT_PATH = path.resolve(__dirname, "..", "extension", "sidepanel.js");
+const BACKGROUND_SOURCE = fs
+  .readFileSync(BACKGROUND_SCRIPT_PATH, "utf8")
+  .replace(/^\s*import\s+\{\s*detectSiteId\s*\}\s+from\s+["']\.\/site_detection\.js["'];?\r?\n?/, "");
+const SIDEPANEL_SOURCE = fs
+  .readFileSync(SIDEPANEL_SCRIPT_PATH, "utf8")
+  .replace(/^\s*import\s+\{\s*detectSiteId\s*\}\s+from\s+["']\.\/site_detection\.js["'];?\r?\n?/, "");
+
+function createBackgroundHarness({ initialStorage = {}, tabs = [], tabSendMessage } = {}) {
+  const storageData = structuredClone(initialStorage);
+  const runtimeListeners = [];
+  const runtimeMessages = [];
+  const alarmListeners = [];
+  const sidePanelOpens = [];
+  const tabMessages = [];
+  const sockets = [];
+  let nextTimerId = 1;
+  const timers = new Map();
+
+  class FakeWebSocket {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSING = 2;
+    static CLOSED = 3;
+
+    constructor(url) {
+      this.url = url;
+      this.readyState = FakeWebSocket.CONNECTING;
+      this.sent = [];
+      this.onopen = null;
+      this.onmessage = null;
+      this.onclose = null;
+      this.onerror = null;
+      sockets.push(this);
+    }
+
+    open() {
+      this.readyState = FakeWebSocket.OPEN;
+      this.onopen?.();
+    }
+
+    receive(payload) {
+      return this.onmessage?.({ data: typeof payload === "string" ? payload : JSON.stringify(payload) });
+    }
+
+    send(data) {
+      this.sent.push(JSON.parse(data));
+    }
+
+    close(code = 1000) {
+      this.readyState = FakeWebSocket.CLOSED;
+      this.onclose?.({ code });
+    }
+  }
+
+  const fakeSetTimeout = (fn) => {
+    const id = nextTimerId++;
+    timers.set(id, fn);
+    return id;
+  };
+  const fakeClearTimeout = (id) => {
+    timers.delete(id);
+  };
+
+  const chromeObj = {
+    storage: {
+      local: {
+        get: async (keys) => {
+          const list = Array.isArray(keys) ? keys : [keys];
+          const out = {};
+          for (const k of list) {
+            if (Object.prototype.hasOwnProperty.call(storageData, k)) out[k] = structuredClone(storageData[k]);
+          }
+          return out;
+        },
+        set: async (patch) => {
+          Object.assign(storageData, structuredClone(patch));
+        },
+        remove: async (key) => {
+          delete storageData[key];
+        },
+      },
+    },
+    tabs: {
+      query: async () => structuredClone(tabs),
+      get: async (tabId) => {
+        const found = tabs.find((t) => t.id === tabId);
+        if (!found) throw new Error(`Tab ${tabId} not found`);
+        return structuredClone(found);
+      },
+      sendMessage: async (tabId, payload, opts) => {
+        tabMessages.push({ tabId, payload, opts });
+        if (tabSendMessage) return tabSendMessage(tabId, payload, opts);
+        return { started: true };
+      },
+      onActivated: { addListener: () => {} },
+      onUpdated: { addListener: () => {} },
+      onRemoved: { addListener: () => {} },
+    },
+    windows: {
+      WINDOW_ID_NONE: -1,
+      getLastFocused: async () => ({ id: 1 }),
+      onFocusChanged: { addListener: () => {} },
+    },
+    scripting: {
+      executeScript: async () => {},
+    },
+    alarms: {
+      create: () => {},
+      onAlarm: { addListener: (fn) => alarmListeners.push(fn) },
+    },
+    contextMenus: {
+      removeAll: (cb) => cb?.(),
+      create: () => {},
+      onClicked: { addListener: () => {} },
+    },
+    sidePanel: {
+      setPanelBehavior: async () => {},
+      open: async (opts) => {
+        sidePanelOpens.push(opts);
+      },
+    },
+    runtime: {
+      onInstalled: { addListener: () => {} },
+      onStartup: { addListener: () => {} },
+      onConnect: { addListener: () => {} },
+      onMessage: { addListener: (fn) => runtimeListeners.push(fn) },
+      sendMessage: async (msg) => {
+        runtimeMessages.push(msg);
+      },
+    },
+  };
+
+  const context = vm.createContext({
+    detectSiteId,
+    chrome: chromeObj,
+    WebSocket: FakeWebSocket,
+    fetch: async () => {
+      throw new Error("Unexpected network fetch in background test");
+    },
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
+    setInterval: fakeSetTimeout,
+    clearInterval: fakeClearTimeout,
+    URL,
+    Set,
+    Map,
+    Promise,
+    Date,
+    JSON,
+    RegExp,
+    Error,
+    Array,
+    Object,
+    Number,
+    String,
+    Boolean,
+    AbortController,
+    TextDecoder,
+    console,
+  });
+
+  vm.runInContext(BACKGROUND_SOURCE, context, { filename: BACKGROUND_SCRIPT_PATH });
+
+  const dispatchRuntimeMessage = (message, sender = {}) =>
+    new Promise((resolve) => {
+      let resolved = false;
+      const keepOpen = runtimeListeners[0](message, sender, (res) => {
+        resolved = true;
+        resolve(res);
+      });
+      if (!keepOpen && !resolved) resolve(undefined);
+    });
+
+  return {
+    storageData,
+    runtimeMessages,
+    alarmListeners,
+    sidePanelOpens,
+    tabMessages,
+    sockets,
+    timers,
+    dispatchRuntimeMessage,
+  };
+}
+
+test("background.js manages pairing, tab attach/enable updates, and 4401 auth rejection", async () => {
+  const harness = createBackgroundHarness({
+    tabs: [
+      { id: 12, title: "ChatGPT", url: "https://chatgpt.com/c/1", active: true, windowId: 1 },
+      { id: 99, title: "Settings", url: "chrome://settings", active: false, windowId: 1 },
+    ],
+  });
+  await flushMicrotasks();
+
+  // Without pairingToken, no socket opens and state reports missing token
+  assert.equal(harness.sockets.length, 0);
+  const initialState = harness.runtimeMessages.find((m) => m.type === "bridge_ws_state");
+  assert.equal(initialState.connected, false);
+  assert.match(initialState.error, /Pairing token not configured/i);
+
+  // Attach tab 12, configure token, and reconnect
+  harness.storageData.pairingToken = "scb_test_token";
+  const attachRes = await harness.dispatchRuntimeMessage({
+    type: "set_tab_attached",
+    tabId: 12,
+    attached: true,
+    enabled: true,
+  });
+  assert.equal(attachRes.ok, true);
+  assert.equal(attachRes.attachedTabs.length, 1);
+  assert.equal(attachRes.attachedTabs[0].adapter_id, "chatgpt");
+
+  const reconnectRes = await harness.dispatchRuntimeMessage({ type: "reconnect_bridge" });
+  assert.equal(reconnectRes.ok, true);
+  assert.equal(harness.sockets.length, 1);
+  assert.equal(harness.sockets[0].url, "ws://127.0.0.1:4010/api/bridge/ws?token=scb_test_token");
+
+  harness.sockets[0].open();
+  await flushMicrotasks(20);
+
+  const snapshotMsg = harness.sockets[0].sent.find((m) => m.type === "register_tabs");
+  assert.ok(snapshotMsg);
+  assert.equal(snapshotMsg.tabs.length, 1);
+  assert.equal(snapshotMsg.tabs[0].tab_id, "12");
+  assert.equal(snapshotMsg.tabs[0].enabled, true);
+
+  // Studio pauses tab via WebSocket set_tab_enabled
+  await harness.sockets[0].receive({ type: "set_tab_enabled", tab_id: "12", enabled: false });
+  assert.equal(harness.storageData.attachedTabs["12"].enabled, false);
+
+  const status = await harness.dispatchRuntimeMessage({ type: "get_bridge_status" });
+  assert.equal(status.connected, true);
+  assert.equal(status.attachedTabs[0].enabled, false);
+
+  // HTTP 4401 rejection marks wsAuthRejected so alarm heartbeat does not reconnect
+  harness.sockets[0].close(4401);
+  await flushMicrotasks();
+  const rejectedState = harness.runtimeMessages.findLast((m) => m.type === "bridge_ws_state");
+  assert.equal(rejectedState.connected, false);
+  assert.match(rejectedState.error, /4401/);
+
+  harness.alarmListeners[0]({ name: "smartcore-bridge-reconnect" });
+  await flushMicrotasks();
+  assert.equal(harness.sockets.length, 1);
+  harness.timers.clear();
+});
+
+test("background.js routes open_companion_action and relays prompt_request / prompt_done safely", async () => {
+  const harness = createBackgroundHarness({
+    initialStorage: {
+      pairingToken: "scb_live",
+      attachedTabs: { "12": { enabled: true } },
+    },
+    tabs: [{ id: 12, title: "DeepSeek", url: "https://chat.deepseek.com/", active: true, windowId: 1 }],
+  });
+  await flushMicrotasks();
+  const ws = harness.sockets[0];
+  ws.open();
+  await flushMicrotasks();
+
+  // Companion action opens side panel, persists action, and notifies runtime
+  const compRes = await harness.dispatchRuntimeMessage(
+    {
+      type: "open_companion_action",
+      action: { mode: "explain", selection: "test code", auto_run: true },
+    },
+    { tab: { id: 7 } },
+  );
+  assert.deepEqual(structuredClone(compRes), { ok: true, panelOpened: true });
+  assert.deepEqual(structuredClone(harness.sidePanelOpens), [{ tabId: 7 }]);
+  assert.equal(harness.storageData.pendingCompanionAction.mode, "explain");
+  assert.ok(harness.runtimeMessages.some((m) => m.type === "companion_trigger_action"));
+
+  // Origin mismatch on prompt_request is rejected before messaging tab
+  await ws.receive({
+    type: "prompt_request",
+    request_id: "req-bad-origin",
+    tab_id: "12",
+    tab_url: "https://chatgpt.com/",
+    prompt: "hi",
+  });
+  assert.equal(harness.tabMessages.length, 0);
+  const originErr = ws.sent.find((m) => m.type === "prompt_error" && m.request_id === "req-bad-origin");
+  assert.ok(originErr);
+  assert.match(originErr.message, /changed sites/i);
+
+  // Valid prompt_request forwards to tab and relays prompt_done from matching tab + frameId=0
+  await ws.receive({
+    type: "prompt_request",
+    request_id: "req-ok",
+    tab_id: "12",
+    tab_url: "https://chat.deepseek.com/",
+    adapter: { id: "deepseek" },
+    prompt: "hello",
+  });
+  assert.equal(harness.tabMessages.length, 1);
+  assert.equal(harness.tabMessages[0].payload.type, "bridge_run_prompt");
+
+  // Wrong frameId must be ignored
+  await harness.dispatchRuntimeMessage(
+    { type: "prompt_delta", request_id: "req-ok", content: "spoof" },
+    { tab: { id: 12 }, frameId: 2 },
+  );
+  assert.equal(ws.sent.some((m) => m.type === "prompt_delta"), false);
+
+  await harness.dispatchRuntimeMessage(
+    { type: "prompt_done", request_id: "req-ok", content: "answer" },
+    { tab: { id: 12 }, frameId: 0 },
+  );
+  const relayedDone = ws.sent.find((m) => m.type === "prompt_done" && m.request_id === "req-ok");
+  assert.ok(relayedDone);
+  assert.equal(relayedDone.content, "answer");
+  harness.timers.clear();
+});
+
+test("sidepanel.js wires i18n toggle, companion SSE streaming, and tab attachment", async () => {
+  class DomElement {
+    constructor(tagName = "div", id = "", attrs = {}) {
+      this.tagName = tagName.toUpperCase();
+      this.id = id;
+      this.attrs = { ...attrs };
+      this.children = [];
+      this.style = {};
+      this.value = "";
+      this.textContent = "";
+      this.checked = false;
+      this.disabled = false;
+      this.className = "";
+      this.scrollTop = 0;
+      this.scrollHeight = 100;
+      this.listeners = {};
+      this._classes = new Set();
+      this.classList = {
+        add: (...names) => names.forEach((n) => this._classes.add(n)),
+        remove: (...names) => names.forEach((n) => this._classes.delete(n)),
+        toggle: (name) => (this._classes.has(name) ? this._classes.delete(name) : this._classes.add(name)),
+        contains: (name) => this._classes.has(name),
+      };
+    }
+    get options() {
+      return this.children;
+    }
+    set innerHTML(val) {
+      if (val === "") this.children = [];
+    }
+    setAttribute(name, val) {
+      this.attrs[name] = String(val);
+    }
+    getAttribute(name) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null;
+    }
+    append(...nodes) {
+      this.children.push(...nodes);
+    }
+    appendChild(node) {
+      this.children.push(node);
+      return node;
+    }
+    addEventListener(type, fn) {
+      (this.listeners[type] ||= []).push(fn);
+    }
+    click() {
+      this.onclick?.();
+      for (const fn of this.listeners.click || []) fn({ target: this });
+    }
+  }
+
+  const byId = new Map();
+  for (const id of [
+    "statusBadge", "langBtn", "settingsToggleBtn", "settingsPanel", "studioUrlInput",
+    "tokenInput", "saveChatCheck", "floatingWidgetCheck", "saveConnBtn", "refreshBtn",
+    "connError", "tabCompanionBtn", "tabBridgeBtn", "companionView", "bridgeView",
+    "pageTitleText", "pageUrlText", "selectionBanner", "modelSelect", "chatLog",
+    "promptInput", "sendBtn", "bridgeCurrentTitle", "adapterSelect", "attachCurrentBtn",
+    "attachResult", "attachedTabsList",
+  ]) {
+    byId.set(id, new DomElement("div", id));
+  }
+  const chipSummarize = new DomElement("button", "", { "data-mode": "summarize", "data-i18n": "quickSummarize" });
+  const titleLabel = new DomElement("span", "", { "data-i18n": "tabCompanion" });
+  const promptNode = byId.get("promptInput");
+  promptNode.setAttribute("data-i18n-placeholder", "promptPlaceholder");
+
+  const storageData = { lang: "ar", pairingToken: "scb_sp" };
+  const sentRuntime = [];
+  const fetchCalls = [];
+  let attachedTabs = [
+    { tab_id: "12", title: "ChatGPT", adapter_id: "chatgpt", enabled: true, manual_adapter: false },
+  ];
+
+  const documentObj = {
+    documentElement: { lang: "ar", dir: "rtl" },
+    getElementById: (id) => byId.get(id) || null,
+    createElement: (tag) => new DomElement(tag),
+    querySelectorAll: (sel) => {
+      if (sel === "[data-i18n]") return [chipSummarize, titleLabel];
+      if (sel === "[data-i18n-placeholder]") return [promptNode];
+      if (sel === ".chip-btn") return [chipSummarize];
+      return [];
+    },
+  };
+
+  const chromeObj = {
+    storage: {
+      local: {
+        get: async (keys) => {
+          const out = {};
+          for (const k of keys) {
+            if (Object.prototype.hasOwnProperty.call(storageData, k)) out[k] = storageData[k];
+          }
+          return out;
+        },
+        set: async (patch) => Object.assign(storageData, patch),
+        remove: async (k) => delete storageData[k],
+      },
+    },
+    tabs: {
+      query: async () => [{ id: 12, title: "ChatGPT", url: "https://chatgpt.com/c/1" }],
+      sendMessage: async () => ({
+        title: "ChatGPT",
+        url: "https://chatgpt.com/c/1",
+        selection: "selected snippet",
+        page_text: "body text",
+      }),
+      onActivated: { addListener: () => {} },
+      onUpdated: { addListener: () => {} },
+    },
+    runtime: {
+      onMessage: { addListener: () => {} },
+      sendMessage: async (msg) => {
+        sentRuntime.push(msg);
+        if (msg.type === "get_bridge_status") {
+          return { connected: true, error: "", attachedTabs };
+        }
+        if (msg.type === "set_tab_attached") {
+          attachedTabs = [
+            { tab_id: String(msg.tabId), title: "ChatGPT", adapter_id: msg.adapterId || "chatgpt", enabled: true, manual_adapter: Boolean(msg.manualAdapter) },
+          ];
+          return { ok: true, connected: true, attachedTabs };
+        }
+        return { ok: true };
+      },
+    },
+  };
+
+  const fetchMock = async (url, init) => {
+    fetchCalls.push({ url, init });
+    if (url.endsWith("/api/health")) {
+      return {
+        ok: true,
+        json: async () => ({ bridge_models: ["bridge/ext:12"], models: ["smart-core"] }),
+      };
+    }
+    if (url.endsWith("/api/bridge/companion")) {
+      const encoder = new TextEncoder();
+      const chunks = [
+        encoder.encode('data: {"type":"delta","content":"Summary "}\n\n'),
+        encoder.encode('data: {"type":"done","content":"Summary complete","conversation_id":"conv-sp"}\n\n'),
+      ];
+      let idx = 0;
+      return {
+        ok: true,
+        body: {
+          getReader: () => ({
+            read: async () => (idx < chunks.length ? { value: chunks[idx++], done: false } : { value: undefined, done: true }),
+          }),
+        },
+      };
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+
+  const context = vm.createContext({
+    detectSiteId,
+    document: documentObj,
+    chrome: chromeObj,
+    fetch: fetchMock,
+    navigator: { clipboard: { writeText: async () => {} } },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    TextDecoder,
+    Set,
+    Array,
+    Object,
+    Promise,
+    Date,
+    JSON,
+    Number,
+    String,
+    Boolean,
+    Error,
+  });
+
+  vm.runInContext(SIDEPANEL_SOURCE, context, { filename: SIDEPANEL_SCRIPT_PATH });
+  await flushMicrotasks(30);
+
+  assert.equal(byId.get("statusBadge").textContent, "متصل بـ SmartCore");
+  assert.equal(byId.get("modelSelect").options.length, 2);
+  assert.equal(byId.get("modelSelect").value, "bridge/ext:12");
+  assert.equal(byId.get("attachedTabsList").children.length, 1);
+
+  // Toggle language AR -> EN
+  byId.get("langBtn").click();
+  await flushMicrotasks(30);
+  assert.equal(documentObj.documentElement.lang, "en");
+  assert.equal(documentObj.documentElement.dir, "ltr");
+  assert.equal(byId.get("langBtn").textContent, "ع");
+  assert.equal(byId.get("statusBadge").textContent, "Connected");
+
+  // Trigger summarize chip -> streams SSE into chatLog
+  chipSummarize.click();
+  await flushMicrotasks(30);
+  const companionCall = fetchCalls.find((c) => c.url.endsWith("/api/bridge/companion"));
+  assert.ok(companionCall);
+  assert.equal(JSON.parse(companionCall.init.body).mode, "summarize");
+  const assistantBubble = byId.get("chatLog").children[1];
+  assert.equal(assistantBubble.children[1].textContent, "Summary complete");
+
+  // Attach current tab via attachCurrentBtn
+  byId.get("adapterSelect").value = "deepseek";
+  byId.get("attachCurrentBtn").click();
+  await flushMicrotasks(30);
+  const attachMsg = sentRuntime.find((m) => m.type === "set_tab_attached");
+  assert.ok(attachMsg);
+  assert.equal(attachMsg.tabId, 12);
+  assert.equal(attachMsg.adapterId, "deepseek");
+  assert.equal(attachMsg.manualAdapter, true);
+});
