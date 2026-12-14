@@ -4,19 +4,13 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import aclosing, suppress
+from contextlib import aclosing
 from collections import deque
-from dataclasses import dataclass, field
 from datetime import datetime, timezone
-import hashlib
-import hmac
-import json
-import math
 from pathlib import Path
 import sys
 import time
 from typing import Any, AsyncIterator
-from urllib.parse import urlparse, urlunparse
 import uuid
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -27,193 +21,37 @@ from agent_protocol import ChatInputMessage  # noqa: E402
 from browser_agent import BrowserSessionManager  # noqa: E402
 from bridge_adapters import (  # noqa: E402
     DEFAULT_WEB_ADAPTERS as DEFAULT_WEB_ADAPTERS,
-    detect_human_gate,
-    detect_site_adapter_id,
+    detect_human_gate as detect_human_gate,
+    detect_site_adapter_id as detect_site_adapter_id,
 )
-from bridge_config import BridgeConfigStore, PROJECT_ROOT, get_bridge_config_path, get_extension_dir  # noqa: E402
-from bridge_prompt import format_messages_for_web_chat, latest_bridge_attachment  # noqa: E402
-
-
-_ALLOWED_PROBE_GROUPS = ("input", "send", "response", "stop", "error")
-_ALLOWED_PROBE_METRICS = ("total", "visible", "enabled", "matched")
-_MAX_DIAGNOSTIC_ELAPSED_MS = 86_400_000
-_MAX_DIAGNOSTIC_PROBE_COUNT = 1_000_000
-
-
-def _bounded_int(val: Any, *, maximum: int) -> int | None:
-    """Coerce a finite numeric/digit value to ``[0, maximum]``, rejecting bool/NaN/Inf."""
-    if val is None or isinstance(val, bool):
-        return None
-    if isinstance(val, int):
-        if val <= 0:
-            return 0
-        return maximum if val >= maximum else val
-    if isinstance(val, float):
-        if not math.isfinite(val):
-            return None
-        if val <= 0:
-            return 0
-        return maximum if val >= maximum else int(val)
-    if isinstance(val, str):
-        text = val.strip()
-        if not text or len(text) > 64:
-            return None
-        try:
-            parsed = float(text)
-        except (TypeError, ValueError, OverflowError):
-            return None
-        if not math.isfinite(parsed):
-            return None
-        if parsed <= 0:
-            return 0
-        return maximum if parsed >= maximum else int(parsed)
-    return None
-
-
-def _sanitize_diagnostic_url(raw_url: Any) -> str | None:
-    """Strip credentials, query string, and fragment from diagnostic URLs."""
-    if not isinstance(raw_url, str):
-        return None
-    text = raw_url.strip()
-    if not text:
-        return None
-    try:
-        parsed = urlparse(text)
-    except ValueError:
-        return None
-    scheme = parsed.scheme.lower()
-    if scheme == "about":
-        path = parsed.path.strip()
-        return f"about:{path}"[:300] if path else None
-    if scheme not in ("http", "https"):
-        return None
-    host_port = parsed.netloc.rsplit("@", 1)[-1]
-    if not host_port:
-        return None
-    return urlunparse((scheme, host_port, parsed.path, "", "", ""))[:300]
-
-
-def _sanitize_diagnostics(raw: Any) -> dict[str, Any] | None:
-    """Validate and bound diagnostic metadata attached to extension errors."""
-    if not isinstance(raw, dict) or not raw:
-        return None
-    clean: dict[str, Any] = {}
-    for key in ("stage", "adapter_id", "submit_mode", "reject_reason"):
-        val = raw.get(key)
-        if isinstance(val, str) and val.strip():
-            clean[key] = val.strip()[:300]
-    clean_url = _sanitize_diagnostic_url(raw.get("url"))
-    if clean_url:
-        clean["url"] = clean_url
-    for key in ("saw_generating", "saw_reply_node", "confirmed_submission"):
-        val = raw.get(key)
-        if isinstance(val, bool):
-            clean[key] = val
-    elapsed = _bounded_int(raw.get("elapsed_ms"), maximum=_MAX_DIAGNOSTIC_ELAPSED_MS)
-    if elapsed is not None:
-        clean["elapsed_ms"] = elapsed
-    raw_probes = raw.get("probes")
-    if isinstance(raw_probes, dict) and raw_probes:
-        probes: dict[str, dict[str, int]] = {}
-        for group, counts in raw_probes.items():
-            if not isinstance(group, str) or group not in _ALLOWED_PROBE_GROUPS or not isinstance(counts, dict):
-                continue
-            entry: dict[str, int] = {}
-            for metric in _ALLOWED_PROBE_METRICS:
-                bounded = _bounded_int(counts.get(metric), maximum=_MAX_DIAGNOSTIC_PROBE_COUNT)
-                if bounded is not None:
-                    entry[metric] = bounded
-            if entry:
-                probes[group] = entry
-        if probes:
-            clean["probes"] = probes
-    return clean or None
-
-
-def _format_diagnostics_summary(diag: dict[str, Any]) -> str:
-    """Render a compact single-line diagnostic tag from sanitized failure metadata."""
-    parts: list[str] = []
-    for label, key in (
-        ("stage", "stage"),
-        ("adapter", "adapter_id"),
-        ("reason", "reject_reason"),
-        ("submit", "submit_mode"),
-    ):
-        if diag.get(key):
-            parts.append(f"{label}={diag[key]}")
-    for label, key in (
-        ("gen", "saw_generating"),
-        ("reply", "saw_reply_node"),
-        ("confirmed", "confirmed_submission"),
-    ):
-        if key in diag:
-            parts.append(f"{label}={1 if diag[key] else 0}")
-    probes = diag.get("probes")
-    if isinstance(probes, dict):
-        for label, group, num_key in (
-            ("in", "input", "visible"),
-            ("send", "send", "enabled"),
-            ("resp", "response", "visible"),
-        ):
-            grp = probes.get(group)
-            if isinstance(grp, dict) and "total" in grp:
-                parts.append(f"{label}={grp.get(num_key, 0)}/{grp['total']}")
-        err_grp = probes.get("error")
-        if isinstance(err_grp, dict) and "visible" in err_grp:
-            parts.append(f"err={err_grp['visible']}")
-    if "elapsed_ms" in diag:
-        parts.append(f"{diag['elapsed_ms']}ms")
-    return f"[diag: {' '.join(parts)}]" if parts else ""
-
-
-@dataclass
-class BridgeTabState:
-    tab_id: str
-    conn_id: str
-    title: str
-    url: str
-    adapter_id: str
-    enabled: bool = True
-    status: str = "ready"
-    last_error: str = ""
-    last_diagnostics: dict[str, Any] | None = None
-    image_attachments: bool = False
-    active: bool = False
-    updated_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
-
-    @property
-    def target_id(self) -> str:
-        return f"ext:{self.tab_id}"
-
-    @property
-    def model_id(self) -> str:
-        return f"bridge/{self.target_id}"
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "id": self.target_id,
-            "model_id": self.model_id,
-            "source": "extension",
-            "tab_id": self.tab_id,
-            "conn_id": self.conn_id,
-            "title": self.title,
-            "url": self.url,
-            "adapter_id": self.adapter_id,
-            "enabled": self.enabled,
-            "status": self.status,
-            "last_error": self.last_error,
-            "last_diagnostics": self.last_diagnostics,
-            "image_attachments": self.image_attachments,
-            "active": self.active,
-            "updated_at": self.updated_at,
-        }
-
-
-@dataclass
-class PendingBridgePrompt:
-    conn_id: str
-    tab_id: str
-    queue: asyncio.Queue[dict[str, Any]] = field(default_factory=asyncio.Queue)
+from bridge_config import (  # noqa: E402
+    BridgeConfigStore as BridgeConfigStore,
+    PROJECT_ROOT as PROJECT_ROOT,
+    get_bridge_config_path as get_bridge_config_path,
+    get_extension_dir as get_extension_dir,
+)
+from bridge_diagnostics import (  # noqa: E402
+    _ALLOWED_PROBE_GROUPS as _ALLOWED_PROBE_GROUPS,
+    _ALLOWED_PROBE_METRICS as _ALLOWED_PROBE_METRICS,
+    _MAX_DIAGNOSTIC_ELAPSED_MS as _MAX_DIAGNOSTIC_ELAPSED_MS,
+    _MAX_DIAGNOSTIC_PROBE_COUNT as _MAX_DIAGNOSTIC_PROBE_COUNT,
+    _bounded_int as _bounded_int,
+    _format_diagnostics_summary as _format_diagnostics_summary,
+    _sanitize_diagnostic_url as _sanitize_diagnostic_url,
+    _sanitize_diagnostics as _sanitize_diagnostics,
+)
+from bridge_prompt import (  # noqa: E402
+    format_messages_for_web_chat as format_messages_for_web_chat,
+    latest_bridge_attachment as latest_bridge_attachment,
+)
+from bridge_transports import (  # noqa: E402
+    BridgeTabState as BridgeTabState,
+    PendingBridgePrompt as PendingBridgePrompt,
+    complete_bridge_reply as complete_bridge_reply,
+    dispatch_bridge_webhook as dispatch_bridge_webhook,
+    stream_extension_prompt as stream_extension_prompt,
+    stream_persistent_prompt as stream_persistent_prompt,
+)
 
 
 class WebBridgeManager:
@@ -485,44 +323,26 @@ class WebBridgeManager:
             f"Requested bridge target {requested_model!r} is not connected or paused."
         )
 
+    def _set_pw_state(self, status: str, error: str | None = None) -> None:
+        self._pw_status = status
+        if error is not None:
+            self._pw_error = error
+
+    def _get_pw_status(self) -> str:
+        return self._pw_status
+
     async def dispatch_webhook(self, event_name: str, payload: dict[str, Any]) -> None:
         cfg = self.store.load()
         webhook_url = str(cfg.get("webhook_url") or "").strip()
         if not webhook_url:
             return
-        try:
-            import httpx
-
-            body_dict = {
-                "event": event_name,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-                **payload,
-            }
-            raw_bytes = json.dumps(body_dict, ensure_ascii=False).encode("utf-8")
-            headers = {"Content-Type": "application/json"}
-            secret = str(cfg.get("webhook_secret") or "").strip()
-            if secret:
-                sig = hmac.new(secret.encode("utf-8"), raw_bytes, hashlib.sha256).hexdigest()
-                headers["X-SmartCore-Signature"] = f"sha256={sig}"
-
-            parsed_wh = urlparse(webhook_url)
-            is_loopback = (parsed_wh.hostname or "").lower() in ("127.0.0.1", "localhost", "::1")
-            async with httpx.AsyncClient(
-                timeout=httpx.Timeout(10.0, connect=3.0),
-                trust_env=not is_loopback,
-            ) as client:
-                resp = await client.post(webhook_url, content=raw_bytes, headers=headers)
-            self._record_event(
-                "webhook_sent",
-                f"Webhook {event_name} -> {webhook_url} (HTTP {resp.status_code})",
-                ok=200 <= resp.status_code < 300,
-            )
-        except Exception as exc:
-            self._record_event(
-                "webhook_failed",
-                f"Webhook {event_name} failed: {type(exc).__name__}: {exc}",
-                ok=False,
-            )
+        await dispatch_bridge_webhook(
+            webhook_url=webhook_url,
+            webhook_secret=str(cfg.get("webhook_secret") or "").strip(),
+            event_name=event_name,
+            payload=payload,
+            record_event=self._record_event,
+        )
 
     async def stream_prompt(
         self,
@@ -582,31 +402,14 @@ class WebBridgeManager:
     async def _completed_reply(
         self, target: dict[str, Any], prompt: str, content: str, latency_ms: float,
     ) -> dict[str, Any]:
-        target_id = str(target["id"])
-        self._record_event(
-            "bridge_chat_ok",
-            f"{target['model_id']} replied ({len(content)} chars, {round(latency_ms)}ms).",
+        return await complete_bridge_reply(
+            target=target,
+            prompt=prompt,
+            content=content,
+            latency_ms=latency_ms,
+            record_event=self._record_event,
+            dispatch_webhook=self.dispatch_webhook,
         )
-        await self.dispatch_webhook(
-            "chat.completed",
-            {
-                "target_id": target_id,
-                "model": target["model_id"],
-                "prompt_preview": prompt[:240],
-                "response": content,
-                "latency_ms": round(latency_ms, 1),
-            },
-        )
-        return {
-            "type": "done",
-            "content": content,
-            "model_used": target["model_id"],
-            "provider": "web_bridge",
-            "key_label": target_id,
-            "is_fallback": False,
-            "latency_ms": round(latency_ms, 1),
-            "total_tokens": 0,
-        }
 
     async def _stream_extension(
         self,
@@ -618,159 +421,27 @@ class WebBridgeManager:
         timeout_s: float,
         t0: float,
     ) -> AsyncIterator[dict[str, Any]]:
-        target_id = str(target["id"])
-        adapter_id = str(target.get("adapter_id") or "custom")
-        tab_state = self._tabs.get(target_id)
-        conn_id = str(target["conn_id"])
-        ws = self._connections.get(conn_id)
-        if ws is None or tab_state is None or tab_state.conn_id != conn_id or not tab_state.enabled:
-            yield {
-                "type": "error",
-                "message": "The paired browser tab became unavailable before the prompt was sent.",
-            }
-            return
-        if attachment and not tab_state.image_attachments:
-            yield {
-                "type": "error",
-                "message": "Reload the updated SmartCore extension and reconnect the tab to send screen images.",
-            }
-            return
-
-        request_id = uuid.uuid4().hex[:14]
-        pending = PendingBridgePrompt(conn_id, str(target["tab_id"]))
-        self._pending[request_id] = pending
-        tab_state.status = "busy"
-
-        accumulated = ""
-        finished = False
-        try:
-            request = {
-                "type": "prompt_request",
-                "request_id": request_id,
-                "tab_id": pending.tab_id,
-                "tab_url": target["url"],
-                "adapter": adapter,
-                "prompt": prompt,
-                "timeout_ms": round(timeout_s * 1000),
-            }
-            if attachment:
-                request["attachment"] = attachment
-            await ws.send_json(request)
-            # The tab enforces timeout_ms itself and then reports a final
-            # reply or a specific error; give that report time to arrive.
-            deadline = time.monotonic() + timeout_s + 10.0
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("Timed out waiting for response from browser tab.")
-                step_timeout = min(remaining, 32.0 if not accumulated else 45.0)
-                msg = await asyncio.wait_for(pending.queue.get(), timeout=step_timeout)
-                mtype = str(msg.get("type", ""))
-                if mtype == "prompt_progress":
-                    # Heartbeat from the tab's poll loop (sent every ~5s
-                    # while it waits): the next wait_for restarts its step timeout.
-                    continue
-                if mtype == "prompt_delta":
-                    piece = str(msg.get("content") or "")
-                    if piece:
-                        accumulated += piece
-                        yield {"type": "delta", "content": piece}
-                elif mtype == "prompt_replace":
-                    replaced = str(msg.get("content") or "")
-                    if replaced:
-                        accumulated = replaced
-                        yield {"type": "replace", "content": accumulated}
-                elif mtype == "prompt_done":
-                    finished = True
-                    final_text = str(msg.get("content") or accumulated)
-                    if not final_text:
-                        raise RuntimeError("The browser returned an empty reply.")
-                    if final_text != accumulated:
-                        if len(final_text) > len(accumulated) and final_text.startswith(accumulated):
-                            extra = final_text[len(accumulated) :]
-                            accumulated = final_text
-                            yield {"type": "delta", "content": extra}
-                        else:
-                            accumulated = final_text
-                            yield {"type": "replace", "content": accumulated}
-                    latency_ms = (time.perf_counter() - t0) * 1000.0
-                    self._last_sent_at[target_id] = time.monotonic()
-                    if tab_state:
-                        tab_state.status = "ready"
-                        tab_state.last_error = ""
-                        tab_state.last_diagnostics = None
-                        tab_state.updated_at = datetime.now(timezone.utc).isoformat()
-                    yield await self._completed_reply(target, prompt, accumulated, latency_ms)
-                    return
-                elif mtype == "prompt_needs_human":
-                    finished = True
-                    reason = str(
-                        msg.get("message")
-                        or "Login or human verification is required in the browser tab."
-                    )
-                    if tab_state:
-                        tab_state.status = "needs_human_action"
-                        tab_state.last_error = reason
-                        tab_state.last_diagnostics = None
-                        tab_state.updated_at = datetime.now(timezone.utc).isoformat()
-                    self._record_event("bridge_needs_human", reason, ok=False)
-                    await self.dispatch_webhook(
-                        "bridge.needs_human",
-                        {"target_id": target_id, "reason": reason},
-                    )
-                    yield {"type": "error", "message": reason}
-                    return
-                elif mtype == "prompt_error":
-                    finished = not msg.get("cancel_local", False)
-                    err = str(msg.get("message") or "Extension bridge failed.").strip() or "Extension bridge failed."
-                    diagnostics = _sanitize_diagnostics(msg.get("diagnostics"))
-                    if diagnostics and "[diag:" not in err:
-                        summary = _format_diagnostics_summary(diagnostics)
-                        if summary:
-                            err = f"{err} {summary}"
-                    if tab_state:
-                        tab_state.status = "error"
-                        tab_state.last_error = err
-                        tab_state.last_diagnostics = diagnostics
-                        tab_state.updated_at = datetime.now(timezone.utc).isoformat()
-                    self._record_event("bridge_error", err, ok=False, diagnostics=diagnostics)
-                    event: dict[str, Any] = {"type": "error", "message": err}
-                    if diagnostics:
-                        event["diagnostics"] = diagnostics
-                    yield event
-                    return
-        except asyncio.TimeoutError:
-            err_msg = (
-                f"Timed out waiting for a reply from browser tab ({adapter_id}). "
-                "Make sure the tab is open, signed in, and uses the matching site adapter in the Extension. "
-                "If it keeps happening, reload the SmartCore extension and the chat tab."
+        async with aclosing(
+            stream_extension_prompt(
+                target=target,
+                adapter=adapter,
+                prompt=prompt,
+                attachment=attachment,
+                timeout_s=timeout_s,
+                t0=t0,
+                tabs=self._tabs,
+                connections=self._connections,
+                pending_prompts=self._pending,
+                last_sent_at=self._last_sent_at,
+                record_event=self._record_event,
+                dispatch_webhook=self.dispatch_webhook,
+                on_completed=self._completed_reply,
+                sanitize_diagnostics=_sanitize_diagnostics,
+                format_diagnostics_summary=_format_diagnostics_summary,
             )
-            if tab_state:
-                tab_state.status = "error"
-                tab_state.last_error = err_msg
-                tab_state.last_diagnostics = None
-                tab_state.updated_at = datetime.now(timezone.utc).isoformat()
-            self._record_event("bridge_timeout", err_msg, ok=False)
-            yield {"type": "error", "message": err_msg}
-            return
-        except Exception as exc:
-            detail = str(exc).strip() or type(exc).__name__
-            err_msg = f"Extension bridge error: {detail}"
-            if tab_state:
-                tab_state.status = "error"
-                tab_state.last_error = err_msg
-                tab_state.last_diagnostics = None
-                tab_state.updated_at = datetime.now(timezone.utc).isoformat()
-            self._record_event("bridge_error", err_msg, ok=False)
-            yield {"type": "error", "message": err_msg}
-            return
-        finally:
-            self._pending.pop(request_id, None)
-            if tab_state and tab_state.status == "busy":
-                tab_state.status = "ready"
-            if not finished and self._connections.get(conn_id) is ws:
-                with suppress(Exception):
-                    await asyncio.shield(ws.send_json({"type": "prompt_cancel", "request_id": request_id}))
+        ) as events:
+            async for event in events:
+                yield event
 
     async def _stream_persistent(
         self,
@@ -782,54 +453,23 @@ class WebBridgeManager:
         timeout_s: float,
         t0: float,
     ) -> AsyncIterator[dict[str, Any]]:
-        target_id = str(target["id"])
-        self._pw_status = "busy"
-        accumulated = ""
-        try:
-            async for ev in self.browser_manager.prompt_persistent_chat(
-                prompt=prompt,
+        async with aclosing(
+            stream_persistent_prompt(
+                browser_manager=self.browser_manager,
+                target=target,
                 adapter=adapter,
-                timeout_s=timeout_s,
-                gate_detector=detect_human_gate,
+                prompt=prompt,
                 attachment=attachment,
-            ):
-                if ev["type"] == "delta":
-                    piece = str(ev.get("content") or "")
-                    if piece:
-                        accumulated += piece
-                        yield {"type": "delta", "content": piece}
-                elif ev["type"] == "replace":
-                    accumulated = str(ev.get("content") or "")
-                    yield {"type": "replace", "content": accumulated}
-                elif ev["type"] == "done":
-                    accumulated = str(ev.get("content") or accumulated)
-                    latency_ms = (time.perf_counter() - t0) * 1000.0
-                    self._last_sent_at[target_id] = time.monotonic()
-                    self._pw_status = "ready"
-                    self._pw_error = ""
-                    yield await self._completed_reply(target, prompt, accumulated, latency_ms)
-                    return
-                elif ev["type"] == "error":
-                    code = str(ev.get("code") or "error")
-                    msg = str(ev.get("message") or "Playwright bridge error.")
-                    self._pw_status = (
-                        "needs_human_action" if code == "needs_human_action" else "error"
-                    )
-                    self._pw_error = msg
-                    self._record_event("bridge_" + code, msg, ok=False)
-                    if code == "needs_human_action":
-                        await self.dispatch_webhook(
-                            "bridge.needs_human",
-                            {"target_id": target_id, "reason": msg},
-                        )
-                    yield {"type": "error", "message": msg}
-                    return
-        except Exception as exc:
-            self._pw_status = "error"
-            self._pw_error = str(exc)
-            self._record_event("bridge_error", str(exc), ok=False)
-            yield {"type": "error", "message": str(exc)}
-            return
-        finally:
-            if self._pw_status == "busy":
-                self._pw_status = "ready"
+                timeout_s=timeout_s,
+                t0=t0,
+                last_sent_at=self._last_sent_at,
+                set_pw_state=self._set_pw_state,
+                get_pw_status=self._get_pw_status,
+                record_event=self._record_event,
+                dispatch_webhook=self.dispatch_webhook,
+                on_completed=self._completed_reply,
+                gate_detector=detect_human_gate,
+            )
+        ) as events:
+            async for event in events:
+                yield event

@@ -10,7 +10,9 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
+import types
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -429,6 +431,402 @@ class WebBridgeUnitTests(unittest.TestCase):
         self.assertEqual(about_ok, {"url": "about:blank"})
         # Verify sanitized payload always serializes cleanly with json.dumps.
         self.assertTrue(json.dumps(sanitized))
+
+    def test_extracted_bridge_modules_and_web_bridge_reexports(self) -> None:
+        import bridge_adapters
+        import bridge_config
+        import bridge_diagnostics
+        import bridge_prompt
+        import bridge_transports
+        import web_bridge
+
+        for name in (
+            "_ALLOWED_PROBE_GROUPS",
+            "_ALLOWED_PROBE_METRICS",
+            "_MAX_DIAGNOSTIC_ELAPSED_MS",
+            "_MAX_DIAGNOSTIC_PROBE_COUNT",
+            "_bounded_int",
+            "_sanitize_diagnostic_url",
+            "_sanitize_diagnostics",
+            "_format_diagnostics_summary",
+        ):
+            self.assertIs(getattr(web_bridge, name), getattr(bridge_diagnostics, name), name)
+
+        for name in ("BridgeTabState", "PendingBridgePrompt"):
+            self.assertIs(getattr(web_bridge, name), getattr(bridge_transports, name), name)
+
+        for name in ("DEFAULT_WEB_ADAPTERS", "detect_human_gate", "detect_site_adapter_id"):
+            self.assertIs(getattr(web_bridge, name), getattr(bridge_adapters, name), name)
+
+        for name in ("BridgeConfigStore", "PROJECT_ROOT", "get_bridge_config_path", "get_extension_dir"):
+            self.assertIs(getattr(web_bridge, name), getattr(bridge_config, name), name)
+
+        self.assertIs(web_bridge.format_messages_for_web_chat, bridge_prompt.format_messages_for_web_chat)
+        self.assertIs(web_bridge.latest_bridge_attachment, bridge_prompt.latest_bridge_attachment)
+        self.assertIs(web_bridge.WebBridgeManager, WebBridgeManager)
+
+        summary = bridge_diagnostics._format_diagnostics_summary({
+            "stage": "await_reply",
+            "adapter_id": "chatgpt",
+            "reject_reason": "timeout",
+            "submit_mode": "enter",
+            "saw_generating": True,
+            "saw_reply_node": False,
+            "confirmed_submission": True,
+            "elapsed_ms": 420,
+            "probes": {
+                "input": {"total": 1, "visible": 1},
+                "send": {"total": 2, "enabled": 1},
+                "response": {"total": 3, "visible": 2},
+                "error": {"visible": 0},
+            },
+        })
+        self.assertEqual(
+            summary,
+            "[diag: stage=await_reply adapter=chatgpt reason=timeout submit=enter "
+            "gen=1 reply=0 confirmed=1 in=1/1 send=1/2 resp=2/3 err=0 420ms]",
+        )
+
+    def test_bridge_transports_contracts_and_persistent_delegation(self) -> None:
+        from bridge_transports import BridgeTabState, PendingBridgePrompt, dispatch_bridge_webhook
+
+        tab = BridgeTabState(
+            tab_id="42",
+            conn_id="c-1",
+            title="Chat",
+            url="https://chat.deepseek.com",
+            adapter_id="deepseek",
+        )
+        self.assertEqual(tab.target_id, "ext:42")
+        self.assertEqual(tab.model_id, "bridge/ext:42")
+        self.assertEqual(tab.to_dict()["source"], "extension")
+        pending = PendingBridgePrompt("c-1", "42")
+        self.assertEqual(pending.tab_id, "42")
+
+        async def exercise(root: Path) -> None:
+            self.assertFalse(await dispatch_bridge_webhook(webhook_url="   ", event_name="noop", payload={}))
+
+            class FakeBrowserManager:
+                def __init__(self) -> None:
+                    self.mode = "ok"
+
+                def persistent_status(self) -> dict[str, object]:
+                    return {"active": True, "url": "https://chat.deepseek.com", "title": "DeepSeek"}
+
+                async def prompt_persistent_chat(self, **_kwargs):
+                    yield {"type": "delta", "content": "Hello "}
+                    if self.mode == "close_early":
+                        await asyncio.sleep(10)
+                        return
+                    if self.mode == "human_gate":
+                        yield {"type": "error", "code": "needs_human_action", "message": "Verify human"}
+                        return
+                    yield {"type": "done", "content": "Hello World"}
+
+            fake_browser = FakeBrowserManager()
+            manager = WebBridgeManager(
+                browser_manager=fake_browser,  # type: ignore[arg-type]
+                config_path=root / "bridge.json",
+                project_root=root,
+            )
+            webhooks: list[tuple[str, dict[str, object]]] = []
+
+            async def fake_webhook(event_name: str, payload: dict[str, object]) -> None:
+                webhooks.append((event_name, payload))
+
+            manager.dispatch_webhook = fake_webhook  # type: ignore[method-assign]
+
+            events: list[dict[str, object]] = []
+            async for ev in manager.stream_prompt(
+                requested_model="bridge/pw:deepseek",
+                messages=[{"role": "user", "content": "hi"}],
+            ):
+                events.append(ev)
+            self.assertEqual(events[-1]["type"], "done")
+            self.assertEqual(events[-1]["content"], "Hello World")
+            self.assertEqual(manager._pw_status, "ready")
+            self.assertEqual(manager._pw_error, "")
+            self.assertEqual(webhooks[-1][0], "chat.completed")
+
+            fake_browser.mode = "human_gate"
+            manager._last_sent_at.clear()
+            gate_events: list[dict[str, object]] = []
+            async for ev in manager.stream_prompt(
+                requested_model="bridge/pw:deepseek",
+                messages=[{"role": "user", "content": "hi"}],
+            ):
+                gate_events.append(ev)
+            self.assertEqual(gate_events[-1], {"type": "error", "message": "Verify human"})
+            self.assertEqual(manager._pw_status, "needs_human_action")
+            self.assertEqual(manager._pw_error, "Verify human")
+            self.assertEqual(webhooks[-1][0], "bridge.needs_human")
+
+            fake_browser.mode = "close_early"
+            manager._last_sent_at.clear()
+            partial = manager.stream_prompt(
+                requested_model="bridge/pw:deepseek",
+                messages=[{"role": "user", "content": "hi"}],
+            )
+            self.assertEqual((await anext(partial))["type"], "meta")
+            self.assertEqual((await anext(partial))["type"], "delta")
+            self.assertEqual(manager._pw_status, "busy")
+            await partial.aclose()
+            self.assertEqual(manager._pw_status, "ready")
+
+        with tempfile.TemporaryDirectory() as folder:
+            asyncio.run(exercise(Path(folder)))
+
+    def test_dispatch_bridge_webhook_hmac_trust_env_and_missing_httpx(self) -> None:
+        from bridge_transports import dispatch_bridge_webhook
+
+        async def exercise() -> None:
+            recorded: list[tuple[str, str, bool]] = []
+
+            def record_event(event_type: str, summary: str, *, ok: bool = True, diagnostics=None) -> None:
+                recorded.append((event_type, summary, ok))
+
+            # Missing httpx dependency degrades gracefully without raising.
+            with patch.dict(sys.modules, {"httpx": None}):
+                ok_missing = await dispatch_bridge_webhook(
+                    webhook_url="http://127.0.0.1:9999/hook",
+                    webhook_secret="secret",
+                    event_name="chat.completed",
+                    payload={"target_id": "ext:1"},
+                    record_event=record_event,
+                )
+            self.assertFalse(ok_missing)
+            self.assertEqual(recorded[-1][0], "webhook_failed")
+            self.assertFalse(recorded[-1][2])
+
+            calls: list[dict[str, object]] = []
+            next_status = {"code": 200}
+
+            class FakeAsyncClient:
+                def __init__(self, *, timeout=None, trust_env=True) -> None:
+                    self.timeout = timeout
+                    self.trust_env = trust_env
+
+                async def __aenter__(self) -> "FakeAsyncClient":
+                    return self
+
+                async def __aexit__(self, *_args: object) -> None:
+                    return None
+
+                async def post(self, url: str, *, content: bytes, headers: dict[str, str]):
+                    calls.append({
+                        "url": url,
+                        "content": content,
+                        "headers": dict(headers),
+                        "trust_env": self.trust_env,
+                        "timeout": self.timeout,
+                    })
+                    return types.SimpleNamespace(status_code=next_status["code"])
+
+            fake_httpx = types.SimpleNamespace(
+                AsyncClient=FakeAsyncClient,
+                Timeout=lambda total, connect=None: (total, connect),
+            )
+
+            with patch.dict(sys.modules, {"httpx": fake_httpx}):
+                secret = "unit-hook-secret"
+                for loopback_url in (
+                    "http://127.0.0.1:5678/hook",
+                    "http://localhost:5678/hook",
+                    "http://[::1]:5678/hook",
+                ):
+                    ok = await dispatch_bridge_webhook(
+                        webhook_url=loopback_url,
+                        webhook_secret=secret,
+                        event_name="chat.completed",
+                        payload={"reply": "سلام"},
+                        record_event=record_event,
+                    )
+                    self.assertTrue(ok)
+                    call = calls[-1]
+                    self.assertFalse(call["trust_env"], loopback_url)
+                    raw_body = call["content"]
+                    assert isinstance(raw_body, bytes)
+                    expected_sig = "sha256=" + hmac.new(
+                        secret.encode("utf-8"), raw_body, hashlib.sha256
+                    ).hexdigest()
+                    self.assertEqual(call["headers"]["Content-Type"], "application/json")
+                    self.assertEqual(call["headers"]["X-SmartCore-Signature"], expected_sig)
+                    self.assertEqual(json.loads(raw_body.decode("utf-8"))["event"], "chat.completed")
+                    self.assertEqual(recorded[-1][0], "webhook_sent")
+                    self.assertTrue(recorded[-1][2])
+
+                next_status["code"] = 503
+                ok_remote = await dispatch_bridge_webhook(
+                    webhook_url="https://hooks.example.com/smartcore",
+                    webhook_secret="",
+                    event_name="bridge.needs_human",
+                    payload={"target_id": "ext:9"},
+                    record_event=record_event,
+                )
+                self.assertFalse(ok_remote)
+                remote_call = calls[-1]
+                self.assertTrue(remote_call["trust_env"])
+                self.assertNotIn("X-SmartCore-Signature", remote_call["headers"])
+                self.assertEqual(recorded[-1][0], "webhook_sent")
+                self.assertFalse(recorded[-1][2])
+
+        asyncio.run(exercise())
+
+    def test_stream_extension_prompt_timeout_and_cancel_paths(self) -> None:
+        from bridge_transports import BridgeTabState, PendingBridgePrompt, stream_extension_prompt
+
+        async def exercise() -> None:
+            def make_state():
+                tab = BridgeTabState(
+                    tab_id="7",
+                    conn_id="c1",
+                    title="ChatGPT",
+                    url="https://chatgpt.com",
+                    adapter_id="chatgpt",
+                )
+                sent: list[dict[str, object]] = []
+
+                class Socket:
+                    async def send_json(self, packet: dict[str, object]) -> None:
+                        sent.append(packet)
+
+                ws = Socket()
+                tabs = {tab.target_id: tab}
+                conns = {"c1": ws}
+                pending: dict[str, PendingBridgePrompt] = {}
+                last_sent: dict[str, float] = {}
+                events: list[tuple[str, str, bool]] = []
+                target = tab.to_dict()
+                adapter = DEFAULT_WEB_ADAPTERS["chatgpt"]
+                return tab, sent, ws, tabs, conns, pending, last_sent, events, target, adapter
+
+            def recorder(events):
+                def _rec(ev_type: str, summary: str, *, ok: bool = True, diagnostics=None) -> None:
+                    events.append((ev_type, summary, ok))
+                return _rec
+
+            # 1) Deadline exhaustion (remaining <= 0) raises & catches timeout cleanly
+            tab, sent, ws, tabs, conns, pending, last_sent, events, target, adapter = make_state()
+            out_deadline = [
+                ev async for ev in stream_extension_prompt(
+                    target=target, adapter=adapter, prompt="hi", attachment=None,
+                    timeout_s=-20.0, t0=0.0, tabs=tabs, connections=conns,
+                    pending_prompts=pending, last_sent_at=last_sent, record_event=recorder(events),
+                )
+            ]
+            self.assertEqual(len(out_deadline), 1)
+            self.assertEqual(out_deadline[0]["type"], "error")
+            self.assertIn("Timed out waiting", out_deadline[0]["message"])
+            self.assertEqual(tab.status, "error")
+            self.assertEqual(events[-1][0], "bridge_timeout")
+            self.assertEqual([p["type"] for p in sent], ["prompt_request", "prompt_cancel"])
+            self.assertFalse(pending)
+
+            # 2) Builtin TimeoutError (Python 3.10 compatibility where TimeoutError != asyncio.TimeoutError)
+            tab, sent, ws, tabs, conns, pending, last_sent, events, target, adapter = make_state()
+
+            async def _timeout_wait_for(coro, timeout=None):
+                coro.close()
+                raise TimeoutError("py310-builtin-timeout")
+
+            with patch("bridge_transports.asyncio.wait_for", side_effect=_timeout_wait_for):
+                out_builtin = [
+                    ev async for ev in stream_extension_prompt(
+                        target=target, adapter=adapter, prompt="hi", attachment=None,
+                        timeout_s=5.0, t0=0.0, tabs=tabs, connections=conns,
+                        pending_prompts=pending, last_sent_at=last_sent, record_event=recorder(events),
+                    )
+                ]
+            self.assertEqual(out_builtin[0]["type"], "error")
+            self.assertIn("Timed out waiting", out_builtin[0]["message"])
+            self.assertEqual(tab.status, "error")
+            self.assertEqual(events[-1][0], "bridge_timeout")
+            self.assertEqual([p["type"] for p in sent], ["prompt_request", "prompt_cancel"])
+
+            # 3) prompt_error without cancel_local finishes without sending spurious prompt_cancel
+            tab, sent, ws, tabs, conns, pending, last_sent, events, target, adapter = make_state()
+
+            class ErrorSocket:
+                async def send_json(self, packet: dict[str, object]) -> None:
+                    sent.append(packet)
+                    if packet.get("type") == "prompt_request":
+                        pending[str(packet["request_id"])].queue.put_nowait({
+                            "type": "prompt_error",
+                            "request_id": packet["request_id"],
+                            "message": "Model refused prompt.",
+                        })
+
+            conns["c1"] = ErrorSocket()
+            out_err = [
+                ev async for ev in stream_extension_prompt(
+                    target=target, adapter=adapter, prompt="hi", attachment=None,
+                    timeout_s=5.0, t0=0.0, tabs=tabs, connections=conns,
+                    pending_prompts=pending, last_sent_at=last_sent, record_event=recorder(events),
+                )
+            ]
+            self.assertEqual(out_err, [{"type": "error", "message": "Model refused prompt."}])
+            self.assertEqual(tab.status, "error")
+            self.assertEqual([p["type"] for p in sent], ["prompt_request"])
+
+            # 4) prompt_error with cancel_local=True emits prompt_cancel while ws remains connected
+            tab, sent, ws, tabs, conns, pending, last_sent, events, target, adapter = make_state()
+
+            class CancelLocalSocket:
+                async def send_json(self, packet: dict[str, object]) -> None:
+                    sent.append(packet)
+                    if packet.get("type") == "prompt_request":
+                        pending[str(packet["request_id"])].queue.put_nowait({
+                            "type": "prompt_error",
+                            "cancel_local": True,
+                            "request_id": packet["request_id"],
+                            "message": "Tab detached.",
+                        })
+
+            conns["c1"] = CancelLocalSocket()
+            out_cancel_local = [
+                ev async for ev in stream_extension_prompt(
+                    target=target, adapter=adapter, prompt="hi", attachment=None,
+                    timeout_s=5.0, t0=0.0, tabs=tabs, connections=conns,
+                    pending_prompts=pending, last_sent_at=last_sent, record_event=recorder(events),
+                )
+            ]
+            self.assertEqual(out_cancel_local, [{"type": "error", "message": "Tab detached."}])
+            self.assertEqual([p["type"] for p in sent], ["prompt_request", "prompt_cancel"])
+
+            # 5) Client/consumer disconnect while ws is still connected sends prompt_cancel;
+            #    if ws disconnected before consumer closes, no prompt_cancel is attempted.
+            tab, sent, ws, tabs, conns, pending, last_sent, events, target, adapter = make_state()
+            stream_conn = stream_extension_prompt(
+                target=target, adapter=adapter, prompt="hi", attachment=None,
+                timeout_s=5.0, t0=0.0, tabs=tabs, connections=conns,
+                pending_prompts=pending, last_sent_at=last_sent, record_event=recorder(events),
+            )
+            step = asyncio.create_task(anext(stream_conn))
+            await asyncio.sleep(0)
+            req_id = str(sent[0]["request_id"])
+            pending[req_id].queue.put_nowait({"type": "prompt_delta", "content": "part"})
+            self.assertEqual(await step, {"type": "delta", "content": "part"})
+            await stream_conn.aclose()
+            self.assertEqual([p["type"] for p in sent], ["prompt_request", "prompt_cancel"])
+            self.assertEqual(tab.status, "ready")
+
+            tab, sent, ws, tabs, conns, pending, last_sent, events, target, adapter = make_state()
+            stream_disc = stream_extension_prompt(
+                target=target, adapter=adapter, prompt="hi", attachment=None,
+                timeout_s=5.0, t0=0.0, tabs=tabs, connections=conns,
+                pending_prompts=pending, last_sent_at=last_sent, record_event=recorder(events),
+            )
+            step_disc = asyncio.create_task(anext(stream_disc))
+            await asyncio.sleep(0)
+            req_id_disc = str(sent[0]["request_id"])
+            pending[req_id_disc].queue.put_nowait({"type": "prompt_delta", "content": "part"})
+            self.assertEqual(await step_disc, {"type": "delta", "content": "part"})
+            conns.pop("c1", None)
+            await stream_disc.aclose()
+            self.assertEqual([p["type"] for p in sent], ["prompt_request"])
+            self.assertEqual(tab.status, "ready")
+
+        asyncio.run(exercise())
 
 
 class PlaywrightPersistentWebChatTests(unittest.TestCase):
@@ -870,6 +1268,7 @@ class StudioApiWebBridgeTests(unittest.TestCase):
                 webhook_hits.append(
                     {
                         "sig": self.headers.get("X-SmartCore-Signature", ""),
+                        "raw": raw,
                         "body": json.loads(raw.decode("utf-8")),
                     }
                 )
@@ -1084,7 +1483,12 @@ class StudioApiWebBridgeTests(unittest.TestCase):
                         self.assertGreaterEqual(len(webhook_hits), 1)
                         last_hit = webhook_hits[-1]
                         self.assertEqual(last_hit["body"]["event"], "chat.completed")
-                        self.assertTrue(str(last_hit["sig"]).startswith("sha256="))
+                        expected_sig = "sha256=" + hmac.new(
+                            wh_secret.encode("utf-8"),
+                            last_hit["raw"],  # type: ignore[arg-type]
+                            hashlib.sha256,
+                        ).hexdigest()
+                        self.assertEqual(last_hit["sig"], expected_sig)
 
                         # 4b) Verify prompt_replace cleans up final reply & OpenAI SSE stream
                         mode_holder["mode"] = "replace"

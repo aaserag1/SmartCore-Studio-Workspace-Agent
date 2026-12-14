@@ -632,7 +632,7 @@ class BrowserSsrfAndResearchTests(unittest.TestCase):
         asyncio.run(exercise_route_handler())
 
         if not HAS_PLAYWRIGHT:
-            return
+            self.skipTest("Playwright is not installed")
 
         # Live Playwright isolation check: manual BrowserView tab cannot leak into restricted agent turn.
         hits: list[str] = []

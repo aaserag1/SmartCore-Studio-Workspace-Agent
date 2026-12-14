@@ -42,7 +42,7 @@ jobs:
         run: python -m unittest discover -s tests -v
 
   studio-tests:
-    name: Studio API, MCP, FreeEngine & Skills tests (Python 3.12)
+    name: Studio API, Playwright, MCP, FreeEngine & Skills tests (Python 3.12)
     runs-on: luxor-ubuntu-medium-4c-8g
     steps:
       - name: Check out repository
@@ -55,13 +55,26 @@ jobs:
           cache: pip
           cache-dependency-path: requirements.txt
 
-      - name: Install Studio dependencies
-        run: python -m pip install -r requirements.txt
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Install Studio and Playwright dependencies
+        run: |
+          python -m pip install -r requirements.txt playwright==1.65.3
+          python -m playwright install --with-deps chromium
+
+      - name: Install frontend dependencies for UI Playwright checks
+        working-directory: app
+        run: npm ci
 
       - name: Verify required runtime packages
-        run: python -c "import fastapi, httpx, mcp, litellm, yaml; from fastapi.testclient import TestClient"
+        run: python -c "import fastapi, httpx, mcp, litellm, playwright, yaml; from fastapi.testclient import TestClient"
 
-      - name: Run full test suite and enforce non-Playwright execution
+      - name: Run full test suite and enforce zero skips across all suites
         run: |
           python - <<'PY'
           import sys
@@ -81,42 +94,65 @@ jobs:
               sys.exit(1)
 
           skipped = {test.id(): reason for test, reason in result.skipped}
-          unexpected_skips = [
-              (test_id, reason)
-              for test_id, reason in skipped.items()
-              if "playwright" not in test_id.lower() or "playwright" not in reason.lower()
-          ]
-          if unexpected_skips:
-              print("Unexpected non-Playwright test skips:", file=sys.stderr)
-              for test_id, reason in unexpected_skips:
+          if skipped:
+              print("Skipped tests are not allowed in full studio-tests:", file=sys.stderr)
+              for test_id, reason in skipped.items():
                   print(f"  - {test_id}: {reason}", file=sys.stderr)
               sys.exit(1)
 
-          executed = [test_id for test_id in discovered if test_id not in skipped]
+          executed = list(discovered)
           required_prefixes = (
-              "test_studio_api.StudioApiTests.",
-              "test_mcp.McpLiveTests.",
-              "test_mcp.McpApiTests.",
-              "test_free_engine.FreeTests.",
-              "test_free_engine.FreeApiTests.",
-              "test_skills.ChatRouteSkillTests.",
+              "test_agent_composition.BrowserSsrfAndResearchTests.",
+              "test_agent_composition.ComposedAgentExecutionTests.",
+              "test_agent_composition.StudioChatCompositionAndResumeTests.",
+              "test_chat_engine_split.ChatEngineSplitTests.",
+              "test_chat_engine_split.ChatEngineStreamingTests.",
               "test_command_runner.CommandRouteTests.",
-              "test_key_health.KeyHealthTests.",
+              "test_command_runner.CommandRunnerTests.",
+              "test_command_runner.ComputerTerminalCancelTests.",
+              "test_command_runner.WorkspaceCommandStreamingTests.",
               "test_config.ConfigValidationTests.",
+              "test_features.DoctorAndCliTests.",
+              "test_features.StatsAndMetricsTests.",
+              "test_free_engine.FreeApiTests.",
+              "test_free_engine.FreeTests.",
+              "test_free_engine.RoutingTests.",
+              "test_key_health.KeyHealthTests.",
+              "test_local_inference.LocalModelTests.",
+              "test_mcp.McpApiTests.",
+              "test_mcp.McpConfigTests.",
+              "test_mcp.McpLiveTests.",
+              "test_mcp.McpStreamableHttpTests.",
+              "test_phase2.BrowserSecurityAndPlaywrightTests.",
               "test_phase2.MediaStudioTests.",
+              "test_phase3.PlaywrightPersistentWebChatTests.",
               "test_phase3.StudioApiWebBridgeTests.",
+              "test_phase3.WebBridgeUnitTests.",
               "test_phase4.StudioApiWorkspaceAndExtensionZipTests.",
+              "test_phase4.WorkspaceSandboxUnitTests.",
+              "test_phase5.ComputerUseUnitTests.",
               "test_phase5.StudioApiComputerUseTests.",
+              "test_repository.RepositoryTests.",
+              "test_skills.ChatRouteSkillTests.",
+              "test_skills.RenderTests.",
+              "test_skills.SkillRegistryTests.",
+              "test_skills.WorkspaceUseSkillTests.",
+              "test_studio_api.ChatEngineUnitTests.",
+              "test_studio_api.StudioApiTests.",
+              "test_studio_api.StudioSettingsPersistenceTests.",
           )
           missing = [
               prefix for prefix in required_prefixes
               if not any(test_id.startswith(prefix) for test_id in executed)
           ]
           if missing:
-              print("Required non-Playwright suites did not execute:", missing, file=sys.stderr)
+              print("Required suites did not execute:", missing, file=sys.stderr)
               sys.exit(1)
-          print(f"Executed {len(executed)} tests cleanly ({len(skipped)} Playwright-only skips).")
+          print(f"Executed {len(executed)} tests cleanly with 0 skips across {len(required_prefixes)} suites.")
           PY
+
+      - name: Run live Chromium UI checks (RTL & LTR)
+        run: python tests/check_chat_ui.py
 
   frontend:
     name: Frontend and extension validation
@@ -136,9 +172,16 @@ jobs:
         working-directory: app
         run: npm ci
 
+      - name: Run frontend unit and DOM tests
+        working-directory: app
+        run: npm test
+
       - name: Type-check and build frontend
         working-directory: app
         run: npm run build
+
+      - name: Run browser extension unit tests
+        run: node --test tests/test_extension_js.mjs
 
       - name: Check browser extension JavaScript syntax
         run: |
