@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   Check,
+  ChevronDown,
   Copy,
   Download,
   FolderOpen,
@@ -221,29 +222,42 @@ export function QuickExtensionDrawer({
         {subTab === "companion" ? (
           <div className="flex min-h-0 flex-1 flex-col gap-3">
             <div className="grid grid-cols-2 gap-2 text-xs">
-              <select
-                value={selectedModel}
-                onChange={(e) => setSelectedModel(e.target.value)}
-                className="rounded-xl border border-slate-700 bg-slate-900 px-2.5 py-2 text-slate-200"
-              >
-                {(models.length > 0 ? models : ["smart-core"]).map((m) => (
-                  <option key={m} value={m}>
-                    {m}
-                  </option>
-                ))}
-              </select>
-              <select
-                value={contextSource}
-                onChange={(e) =>
-                  setContextSource(e.target.value as "auto" | "browser" | "workspace" | "none")
-                }
-                className="rounded-xl border border-slate-700 bg-slate-900 px-2.5 py-2 text-slate-200"
-              >
-                <option value="auto">Context: Auto</option>
-                <option value="browser">Browser Page</option>
-                <option value="workspace">Workspace Tree</option>
-                <option value="none">No Context</option>
-              </select>
+              <div className="relative flex min-w-0 items-center">
+                <select
+                  aria-label={t.modelGroup || "Model"}
+                  value={selectedModel}
+                  onChange={(e) => setSelectedModel(e.target.value)}
+                  className="w-full min-w-0 appearance-none rounded-xl border border-slate-700 bg-slate-900 pe-7 ps-2.5 py-2 text-slate-200 focus:border-emerald-500 focus:outline-none"
+                >
+                  {Array.from(
+                    new Set([
+                      ...(models.length > 0 ? models : ["smart-core"]),
+                      ...(bridgeStatus?.bridge_models ?? []),
+                    ]),
+                  ).map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown className="pointer-events-none absolute end-2 h-3.5 w-3.5 text-slate-400" />
+              </div>
+              <div className="relative flex min-w-0 items-center">
+                <select
+                  aria-label="Context source"
+                  value={contextSource}
+                  onChange={(e) =>
+                    setContextSource(e.target.value as "auto" | "browser" | "workspace" | "none")
+                  }
+                  className="w-full min-w-0 appearance-none rounded-xl border border-slate-700 bg-slate-900 pe-7 ps-2.5 py-2 text-slate-200 focus:border-emerald-500 focus:outline-none"
+                >
+                  <option value="auto">Context: Auto</option>
+                  <option value="browser">Browser Page</option>
+                  <option value="workspace">Workspace Tree</option>
+                  <option value="none">No Context</option>
+                </select>
+                <ChevronDown className="pointer-events-none absolute end-2 h-3.5 w-3.5 text-slate-400" />
+              </div>
             </div>
 
             <div className="flex flex-wrap gap-1.5">
@@ -304,7 +318,14 @@ export function QuickExtensionDrawer({
             <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
               <div className="flex items-center justify-between">
                 <span className="font-semibold text-white">Extension Status</span>
-                <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] text-emerald-300">
+                <span
+                  dir="ltr"
+                  className={`rounded-full px-2.5 py-0.5 text-[11px] ${
+                    (bridgeStatus?.connected_extensions ?? 0) > 0
+                      ? "bg-emerald-500/15 text-emerald-300"
+                      : "bg-slate-800 text-slate-400"
+                  }`}
+                >
                   {bridgeStatus?.connected_extensions ?? 0} Connected
                 </span>
               </div>
@@ -370,11 +391,11 @@ export function QuickExtensionDrawer({
               </div>
             </div>
 
-            <div className="rounded-2xl border border-slate-800 bg-slate-900/50 p-4 text-[11px] leading-relaxed text-slate-300 space-y-1">
+            <div dir="ltr" className="space-y-1 rounded-2xl border border-slate-800 bg-slate-900/50 p-4 text-left text-[11px] leading-relaxed text-slate-300">
               <div className="font-semibold text-white">Install in Chrome / Edge (30 sec):</div>
-              <div>1. Open <code dir="ltr">chrome://extensions</code> or <code dir="ltr">edge://extensions</code></div>
+              <div>1. Open <code>chrome://extensions</code> or <code>edge://extensions</code></div>
               <div>2. Enable <strong>Developer mode</strong></div>
-              <div>3. Click <strong>Load unpacked</strong> & choose the opened/extracted extension folder, then paste URL & Token in the Side Panel.</div>
+              <div>3. Click <strong>Load unpacked</strong> &amp; choose the opened/extracted extension folder, then paste URL &amp; Token in the Side Panel.</div>
             </div>
           </div>
         )}

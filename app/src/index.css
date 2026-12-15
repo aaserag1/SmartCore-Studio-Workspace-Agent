@@ -106,6 +106,10 @@
     font: inherit;
   }
 
+  select {
+    color-scheme: dark;
+  }
+
   :where(button, a, input, textarea, select, [tabindex]):focus-visible {
     outline: 2px solid var(--color-accent);
     outline-offset: 2px;
@@ -129,16 +133,21 @@
   }
 }
 
-/* App canvas: flat. (Previously radial glows.) */
+/* App canvas: calm base with subtle top atmospheric emerald/teal wash. */
 .bg-command-surface {
   background-color: var(--color-canvas);
+  background-image:
+    radial-gradient(ellipse 80% 42% at 50% -12%, rgb(62 207 142 / 0.06), transparent 70%),
+    radial-gradient(ellipse 55% 32% at 85% -8%, rgb(45 212 191 / 0.04), transparent 65%);
 }
 
-/* Legacy card class, now a flat hairline surface matching <Card>. */
+/* Legacy card class, aligned with <Panel> specular hairline + soft depth shadow. */
 .glass-card {
   background: var(--color-surface);
   border: 1px solid var(--color-line);
-  box-shadow: 0 1px 0 rgb(255 255 255 / 0.02) inset;
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.05),
+    0 12px 32px -18px rgb(0 0 0 / 0.65);
 }
 
 .app-sidebar {
@@ -147,9 +156,12 @@
 }
 
 .app-topbar {
-  background: rgb(11 12 14 / 0.85);
+  background: rgb(11 12 14 / 0.82);
   border-color: var(--color-line);
-  backdrop-filter: blur(12px);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.05),
+    0 8px 24px -18px rgb(0 0 0 / 0.7);
+  backdrop-filter: blur(14px);
 }
 
 .nav-link {
@@ -174,11 +186,20 @@
 }
 
 .studio-welcome {
-  background: radial-gradient(ellipse at 100% 0, rgb(62 207 142 / 0.17), transparent 62%), var(--color-surface);
+  background:
+    radial-gradient(ellipse 72% 65% at 100% 0%, rgb(62 207 142 / 0.16), transparent 64%),
+    radial-gradient(ellipse 48% 55% at 72% 0%, rgb(45 212 191 / 0.07), transparent 62%),
+    var(--color-surface);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.08),
+    0 20px 48px -26px rgb(0 0 0 / 0.75);
 }
 
 [dir="rtl"] .studio-welcome {
-  background: radial-gradient(ellipse at 0 0, rgb(62 207 142 / 0.17), transparent 62%), var(--color-surface);
+  background:
+    radial-gradient(ellipse 72% 65% at 0% 0%, rgb(62 207 142 / 0.16), transparent 64%),
+    radial-gradient(ellipse 48% 55% at 28% 0%, rgb(45 212 191 / 0.07), transparent 62%),
+    var(--color-surface);
 }
 
 .studio-recent-row {
@@ -189,10 +210,14 @@
   gap: 0.75rem;
   padding: 0.65rem 0.9rem;
   text-align: start;
-  transition: background-color 120ms ease;
+  border-inline-start: 2px solid transparent;
+  transition: background-color 140ms ease, border-color 140ms ease;
 }
 
-.studio-recent-row:hover { background: var(--color-surface-2); }
+.studio-recent-row:hover {
+  background: var(--color-surface-2);
+  border-inline-start-color: rgb(62 207 142 / 0.45);
+}
 .studio-recent-row:focus-visible { outline-offset: -2px; }
 
 .studio-recent-icon,
@@ -319,4 +344,23 @@
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
   }
+}
+
+/* Unlayered with separate pseudo rules so browser UA defaults cannot restore native select triangles. */
+select.appearance-none,
+.studio-select {
+  -webkit-appearance: none !important;
+  -moz-appearance: none !important;
+  appearance: none !important;
+  background-image: none !important;
+}
+
+select.appearance-none::-ms-expand,
+.studio-select::-ms-expand {
+  display: none !important;
+}
+
+select.appearance-none::picker-icon,
+.studio-select::picker-icon {
+  display: none !important;
 }

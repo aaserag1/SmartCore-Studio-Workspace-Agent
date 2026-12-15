@@ -240,21 +240,23 @@ export function ChatView({
         </div>
 
         <div className={`relative shrink-0 px-4 pb-4 sm:px-6 ${session.isEmpty && !session.openingChat ? "mb-auto" : "pt-2"}`}>
-          {!session.atBottom && !session.isEmpty && !session.openingChat && (
-            <button
-              type="button"
-              onClick={() => {
-                session.setAtBottom(true);
-                session.scrollToBottom();
-              }}
-              aria-label={t.jumpToLatest}
-              title={t.jumpToLatest}
-              className="absolute -top-10 left-1/2 z-10 grid h-9 w-9 -translate-x-1/2 place-items-center rounded-full border border-line-strong bg-surface-2 text-fg-muted shadow-lg shadow-black/40 hover:text-fg"
-            >
-              <ArrowDown className="h-4 w-4" />
-            </button>
-          )}
-          <div className="mx-auto max-w-3xl">
+          <div className="relative mx-auto max-w-3xl">
+            {!slashOpen && !session.atBottom && !session.isEmpty && !session.openingChat && (
+              <div className="pointer-events-none absolute inset-x-0 bottom-full z-10 mb-2 flex justify-center">
+                <button
+                  type="button"
+                  onClick={() => {
+                    session.setAtBottom(true);
+                    session.scrollToBottom(false);
+                  }}
+                  aria-label={t.jumpToLatest}
+                  title={t.jumpToLatest}
+                  className="pointer-events-auto grid h-9 w-9 place-items-center rounded-full border border-line-strong bg-surface-2 text-fg-muted shadow-lg shadow-black/40 hover:text-fg"
+                >
+                  <ArrowDown className="h-4 w-4" />
+                </button>
+              </div>
+            )}
             {session.error && (
               <div role="alert" className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-danger/25 bg-danger/10 px-3 py-2 text-xs text-danger">
                 <span className="min-w-0 break-words">{session.error}</span>

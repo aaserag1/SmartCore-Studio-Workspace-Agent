@@ -2,9 +2,10 @@ import { Suspense, lazy, type ComponentType } from "react";
 import { FolderOpen, Menu, Puzzle, Search } from "lucide-react";
 import { StudioHome } from "./components/StudioHome";
 import { CommandPalette } from "./components/layout/CommandPalette";
+import { GatewayControlPill } from "./components/layout/GatewayControlPill";
 import { StudioSidebar } from "./components/layout/StudioSidebar";
 import { useStudioController } from "./components/layout/useStudioController";
-import { Badge, Button, IconButton, Skeleton, gatewayTone } from "./components/ui";
+import { Button, IconButton, Skeleton } from "./components/ui";
 
 function lazyNamed<TProps, TKey extends string>(
   loader: () => Promise<Record<TKey, ComponentType<TProps>>>,
@@ -114,6 +115,8 @@ export function App() {
         navGroups={navGroups}
         health={health}
         gatewayStatusLabel={gatewayStatusLabel}
+        busyGateway={busyGateway}
+        onGatewayAction={(action) => void handleGatewayAction(action)}
         open={mobileNavOpen}
         onClose={() => setMobileNavOpen(false)}
         onNavigate={navigate}
@@ -150,11 +153,14 @@ export function App() {
 
           <div className="flex shrink-0 items-center gap-1.5">
             {health && (
-              <div className="hidden sm:block lg:hidden">
-                <Badge tone={gatewayTone(health.gateway.status)} dot>
-                  {gatewayStatusLabel}
-                </Badge>
-              </div>
+              <GatewayControlPill
+                t={t}
+                gateway={health.gateway}
+                gatewayStatusLabel={gatewayStatusLabel}
+                busy={busyGateway}
+                onAction={(action) => void handleGatewayAction(action)}
+                onOpenDashboard={() => navigate("dashboard")}
+              />
             )}
             <button
               type="button"
@@ -195,6 +201,12 @@ export function App() {
               t={t}
               lang={lang}
               recentWorkspaces={recentWorkspaces}
+              gateway={health.gateway}
+              activePreset={health.active_preset}
+              gatewayStatusLabel={gatewayStatusLabel}
+              busyGateway={busyGateway}
+              onGatewayAction={(action) => void handleGatewayAction(action)}
+              onOpenDashboard={() => navigate("dashboard")}
               onNewChat={() => openChat(null)}
               onSelectChat={openChat}
               onOpenProject={(folderPath) => void handleOpenFolderInChat(folderPath, true)}

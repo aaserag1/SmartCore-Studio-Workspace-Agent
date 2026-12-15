@@ -262,7 +262,7 @@ export const ar: Record<string, string> = {
   saved: "تم الحفظ",
   languageLabel: "اللغة / Language",
   autoStartLabel: "تشغيل البوابة تلقائيًا عند فتح التطبيق",
-  partialModeLabel: "السماح بالتشغيل بمزود واحد فقط (--allow-partial-providers)",
+  partialModeLabel: "السماح بالتشغيل بمزود واحد فقط (\u2066--allow-partial-providers\u2069)",
   phaseReady: "جاهز للعمل",
   phasePlanned: "مخطط لاحقًا",
   deleteChat: "حذف",

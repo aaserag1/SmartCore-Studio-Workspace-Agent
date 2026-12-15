@@ -167,7 +167,9 @@ export function Message({
                 {t.fallbackBadge}
               </Badge>
             )}
-            {message.key_label && (
+            {message.key_label &&
+              message.key_label !== message.provider &&
+              !(message.model_used || "").includes(message.key_label) && (
               <span dir="ltr" className="font-mono">
                 {message.key_label}
               </span>
@@ -223,7 +225,7 @@ function ToolTrace({
               <span className="shrink-0 font-mono text-[11px] text-fg-subtle" dir="ltr">
                 {s.tool}
               </span>
-              <span className="min-w-0 text-fg-muted">{s.summary}</span>
+              <span dir="auto" className="min-w-0 text-fg-muted">{s.summary}</span>
             </li>
           ))}
         </ol>

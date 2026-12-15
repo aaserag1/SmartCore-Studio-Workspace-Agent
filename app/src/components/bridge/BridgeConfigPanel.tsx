@@ -1,4 +1,4 @@
-import { Check, Copy, RefreshCw, Settings2, Webhook } from "lucide-react";
+import { Check, ChevronDown, Copy, RefreshCw, Settings2, Webhook } from "lucide-react";
 import type { BridgeAdapter, BridgeStatusResponse } from "../../types";
 
 interface BridgePairingCardProps {
@@ -96,9 +96,9 @@ export function BridgePairingCard({
               )}
             </button>
           </div>
-          <p className="mt-2 text-[11px] leading-relaxed text-slate-400">
-            1) Open <code dir="ltr">chrome://extensions</code> or{" "}
-            <code dir="ltr">edge://extensions</code> & enable Developer Mode.
+          <p dir="ltr" className="mt-2 text-left text-[11px] leading-relaxed text-slate-400">
+            1) Open <code>chrome://extensions</code> or{" "}
+            <code>edge://extensions</code> &amp; enable Developer Mode.
             2) Click <strong>Load unpacked</strong> and select this folder.
             3) Open the Side Panel icon to summarize any tab or attach an AI chat tab.
           </p>
@@ -222,22 +222,26 @@ export function BridgeAdapterEditorCard({
 }: BridgeAdapterEditorCardProps) {
   return (
     <div className="space-y-3 rounded-2xl border border-slate-800 bg-slate-900/70 p-5 text-xs">
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <Settings2 className="h-4 w-4 text-emerald-400" />
           <h3 className="text-sm font-semibold text-white">{t.bridgeAdaptersTitle}</h3>
         </div>
-        <select
-          value={selectedAdapterId}
-          onChange={(e) => onSelectAdapter(e.target.value)}
-          className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-slate-200"
-        >
-          {adapters.map((a) => (
-            <option key={a.id} value={a.id}>
-              {a.name} ({a.id})
-            </option>
-          ))}
-        </select>
+        <div className="relative flex min-w-0 items-center">
+          <select
+            aria-label={t.bridgeAdaptersTitle}
+            value={selectedAdapterId}
+            onChange={(e) => onSelectAdapter(e.target.value)}
+            className="min-w-0 appearance-none rounded-lg border border-slate-700 bg-slate-950 pe-7 ps-2.5 py-1 text-slate-200 focus:border-emerald-500 focus:outline-none"
+          >
+            {adapters.map((a) => (
+              <option key={a.id} value={a.id}>
+                {a.name} ({a.id})
+              </option>
+            ))}
+          </select>
+          <ChevronDown className="pointer-events-none absolute end-2 h-3.5 w-3.5 text-slate-400" />
+        </div>
       </div>
 
       {adapterForm && (
@@ -292,7 +296,15 @@ export function BridgeAdapterEditorCard({
                 dir="ltr"
                 aria-label={label}
                 value={(adapterForm[field] ?? []).join(", ")}
-                onChange={(e) => setAdapterForm({ ...adapterForm, [field]: [e.target.value] })}
+                onChange={(e) =>
+                  setAdapterForm({
+                    ...adapterForm,
+                    [field]: e.target.value
+                      .split(",")
+                      .map((s) => s.trim())
+                      .filter(Boolean),
+                  })
+                }
                 className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-[11px] text-slate-200"
               />
             </label>

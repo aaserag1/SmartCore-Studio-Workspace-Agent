@@ -24,7 +24,13 @@ export function Panel({
   padded?: boolean;
 }) {
   return (
-    <section className={cx("rounded-[var(--radius-card)] border border-line bg-surface", padded && "p-5", className)}>
+    <section
+      className={cx(
+        "rounded-[var(--radius-card)] border border-line bg-surface shadow-[inset_0_1px_0_rgb(255_255_255/0.05),0_12px_32px_-18px_rgb(0_0_0/0.65)]",
+        padded && "p-5",
+        className,
+      )}
+    >
       {children}
     </section>
   );
@@ -158,7 +164,7 @@ export function IconButton({
   onClick: () => void;
   disabled?: boolean;
   className?: string;
-} & Pick<ButtonHTMLAttributes<HTMLButtonElement>, "aria-expanded" | "aria-controls">) {
+} & Pick<ButtonHTMLAttributes<HTMLButtonElement>, "aria-expanded" | "aria-controls" | "aria-busy">) {
   return (
     <button
       {...aria}

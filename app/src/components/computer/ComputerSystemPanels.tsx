@@ -36,10 +36,10 @@ export function ComputerTelemetryGrid({ sys }: { sys: SystemInfo }) {
           <span>OS / Host</span>
           <Cpu className="h-4 w-4 text-emerald-400" />
         </div>
-        <div className="mt-2 text-sm font-bold text-white">
+        <div dir="ltr" className="mt-2 text-sm font-bold text-white rtl:text-right">
           {sys.os} {sys.os_release}
         </div>
-        <div className="mt-0.5 truncate text-[11px] text-slate-400">
+        <div dir="ltr" className="mt-0.5 truncate text-[11px] text-slate-400 rtl:text-right">
           {sys.hostname} · {sys.cpu_count} CPU · {sys.machine}
         </div>
       </div>
@@ -49,10 +49,10 @@ export function ComputerTelemetryGrid({ sys }: { sys: SystemInfo }) {
           <span>RAM</span>
           <Activity className="h-4 w-4 text-cyan-400" />
         </div>
-        <div className="mt-2 text-sm font-bold text-white">
+        <div dir="ltr" className="mt-2 text-sm font-bold text-white rtl:text-right">
           {ramUsedPct !== null ? `${ramUsedPct}% Used` : "Active"}
         </div>
-        <div className="mt-0.5 text-[11px] text-slate-400">
+        <div dir="ltr" className="mt-0.5 text-[11px] text-slate-400 rtl:text-right">
           {sys.available_ram_mb ?? "?"} MB free / {sys.total_ram_mb ?? "?"} MB
         </div>
       </div>
@@ -230,7 +230,7 @@ export function QuickLauncherAndExplorer({
           {t.quickAppsTitle}
         </h3>
 
-        <div className="grid grid-cols-3 gap-2">
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
           {quickApps.map((appItem) => (
             <button
               key={appItem.id}
@@ -238,10 +238,10 @@ export function QuickLauncherAndExplorer({
               onClick={() => onLaunchApp(appItem.id)}
               disabled={busy}
               title={appItem.description}
-              className="rounded-xl border border-slate-800 bg-slate-900/80 px-2.5 py-2 text-start transition hover:border-cyan-500/40 hover:bg-slate-800"
+              className="min-w-0 rounded-xl border border-slate-800 bg-slate-900/80 px-2.5 py-2 text-start transition hover:border-cyan-500/40 hover:bg-slate-800"
             >
               <div className="truncate text-xs font-semibold text-white">{appItem.name}</div>
-              <div className="truncate font-mono text-[10px] text-slate-400">{appItem.id}</div>
+              <div dir="ltr" className="truncate font-mono text-[10px] text-slate-400 rtl:text-right">{appItem.id}</div>
             </button>
           ))}
         </div>
@@ -284,7 +284,7 @@ export function QuickLauncherAndExplorer({
             </button>
           )}
         </div>
-        {dirView && (
+        {dirView ? (
           <>
             <div dir="ltr" className="mb-2 truncate font-mono text-[11px] text-cyan-300">
               {dirView.root}
@@ -305,38 +305,48 @@ export function QuickLauncherAndExplorer({
               >
                 <Folder className="h-3 w-3" /> ..
               </button>
-              {dirView.entries.map((entry) => (
-                <div
-                  key={entry.path}
-                  className="flex items-center justify-between gap-2 rounded px-2 py-1 hover:bg-slate-900"
-                >
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (entry.kind === "dir") {
-                        onBrowseDir(entry.path);
-                      } else {
-                        onOpenFile(entry.path);
-                      }
-                    }}
-                    className="flex min-w-0 flex-1 items-center gap-1.5 text-start text-slate-200 hover:text-cyan-300"
-                  >
-                    <Folder
-                      className={`h-3 w-3 shrink-0 ${
-                        entry.kind === "dir" ? "text-amber-300" : "text-slate-500"
-                      }`}
-                    />
-                    <span className="truncate font-mono text-[11px]">{entry.name}</span>
-                  </button>
-                  {entry.kind === "file" && (
-                    <span className="text-[10px] text-slate-500">
-                      {Math.max(1, Math.round(entry.size / 1024))}KB
-                    </span>
-                  )}
+              {dirView.entries.length === 0 ? (
+                <div dir="ltr" className="px-2 py-3 text-center text-[11px] text-slate-500">
+                  No entries found in this folder.
                 </div>
-              ))}
+              ) : (
+                dirView.entries.map((entry) => (
+                  <div
+                    key={entry.path}
+                    className="flex items-center justify-between gap-2 rounded px-2 py-1 hover:bg-slate-900"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (entry.kind === "dir") {
+                          onBrowseDir(entry.path);
+                        } else {
+                          onOpenFile(entry.path);
+                        }
+                      }}
+                      className="flex min-w-0 flex-1 items-center gap-1.5 text-start text-slate-200 hover:text-cyan-300"
+                    >
+                      <Folder
+                        className={`h-3 w-3 shrink-0 ${
+                          entry.kind === "dir" ? "text-amber-300" : "text-slate-500"
+                        }`}
+                      />
+                      <span dir="ltr" className="truncate font-mono text-[11px]">{entry.name}</span>
+                    </button>
+                    {entry.kind === "file" && (
+                      <span dir="ltr" className="shrink-0 text-[10px] text-slate-500">
+                        {Math.max(1, Math.round(entry.size / 1024))}KB
+                      </span>
+                    )}
+                  </div>
+                ))
+              )}
             </div>
           </>
+        ) : (
+          <div dir="ltr" className="rounded-xl border border-dashed border-slate-800 p-4 text-center text-xs text-slate-500">
+            No folder loaded yet.
+          </div>
         )}
       </div>
     </div>
