@@ -265,6 +265,53 @@ class ConfigValidationTests(unittest.TestCase):
         self.assertIsNotNone(executable)
         self.assertTrue(Path(executable).is_file())
 
+    def test_env_utils_reexports_and_helpers(self) -> None:
+        import check_config  # noqa: E402
+        import env_utils  # noqa: E402
+
+        self.assertTrue(set(env_utils.__all__).issubset(check_config.__all__))
+        for symbol in (
+            "DEFAULT_ENV_TEMPLATE",
+            "parse_env_file",
+            "load_env_file",
+            "generate_master_key",
+            "ensure_env_file",
+            "update_env_variables",
+            "split_key_values",
+            "resolve_provider_keys",
+            "mask_secret",
+            "find_litellm_executable",
+            "resolve_listener_address",
+        ):
+            with self.subTest(symbol=symbol):
+                self.assertIs(getattr(check_config, symbol), getattr(env_utils, symbol))
+
+        self.assertEqual(env_utils.mask_secret("short"), "*****")
+        self.assertEqual(env_utils.mask_secret("sk-1234567890abcd"), "sk-1...abcd")
+        self.assertEqual(
+            env_utils.split_key_values(" 'key1' ; \"key2\"\nkey3 "),
+            ["key1", "key2", "key3"],
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            env_path = Path(directory) / ".env"
+            updated = env_utils.update_env_variables(
+                env_path,
+                {"GEMINI_API_KEY": "g-key", "DEEPSEEK_API_KEY": None, "CUSTOM_VAR": "val"},
+                ROOT / ".env.example",
+            )
+            self.assertEqual(updated["GEMINI_API_KEY"], "g-key")
+            self.assertNotIn("DEEPSEEK_API_KEY", updated)
+            self.assertEqual(updated["CUSTOM_VAR"], "val")
+
+            for bad_val in ("foo\nBAR=baz", "foo\rBAR=baz"):
+                with self.subTest(bad_val=bad_val):
+                    with self.assertRaisesRegex(ValueError, "Invalid newline character"):
+                        env_utils.update_env_variables(
+                            env_path,
+                            {"BAD": bad_val},
+                            ROOT / ".env.example",
+                        )
+
 
 if __name__ == "__main__":
     unittest.main()

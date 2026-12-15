@@ -294,6 +294,81 @@ class MediaStudioTests(unittest.TestCase):
                 bad_folder = client.get("/api/media/files/secrets/x.txt")
                 self.assertEqual(bad_folder.status_code, 404)
 
+                bad_traversal = client.get("/api/media/files/images/..%2F..%2Fconfig.yaml")
+                self.assertIn(bad_traversal.status_code, (400, 404))
+
+                bad_backslash = client.get("/api/media/files/images/..%5Cconfig.yaml")
+                self.assertIn(bad_backslash.status_code, (400, 404))
+
+                bad_dotdot = client.get("/api/media/files/images/%2e%2e")
+                self.assertIn(bad_dotdot.status_code, (400, 404))
+
+                outside_secret = root / "outside-secret.txt"
+                outside_secret.write_text("top-secret", encoding="utf-8")
+                escape_path = img_dir / "escape.png"
+                try:
+                    escape_path.symlink_to(outside_secret)
+                except OSError:
+                    escape_path.write_bytes(b"placeholder")
+                    orig_resolve = Path.resolve
+
+                    def _mock_resolve(path_obj: Path, strict: bool = False) -> Path:
+                        resolved = orig_resolve(path_obj, strict=strict)
+                        if resolved == orig_resolve(escape_path, strict=strict):
+                            return orig_resolve(outside_secret, strict=strict)
+                        return resolved
+
+                    with patch.object(Path, "resolve", _mock_resolve):
+                        escaped = client.get("/api/media/files/images/escape.png")
+                        self.assertEqual(escaped.status_code, 404)
+                else:
+                    escaped = client.get("/api/media/files/images/escape.png")
+                    self.assertEqual(escaped.status_code, 404)
+
+    def test_media_store_direct_imports_and_reexports(self) -> None:
+        import media_store  # noqa: E402
+        import media_studio  # noqa: E402
+
+        self.assertTrue(set(media_store.__all__).issubset(media_studio.__all__))
+
+        for symbol in (
+            "PROJECT_ROOT",
+            "_MEDIA_SCHEMA_SQL",
+            "_MIME_EXTENSIONS",
+            "get_media_root",
+            "get_media_db_path",
+            "MediaStore",
+            "_ext_for_mime",
+        ):
+            with self.subTest(symbol=symbol):
+                self.assertIs(getattr(media_studio, symbol), getattr(media_store, symbol))
+
+        self.assertEqual(media_store._ext_for_mime("image/jpeg", ".png"), ".jpg")
+        self.assertEqual(media_store._ext_for_mime("image/webp", ".png"), ".webp")
+        self.assertEqual(media_store._ext_for_mime("video/mp4", ".bin"), ".mp4")
+        self.assertEqual(media_store._ext_for_mime("application/octet-stream", ".bin"), ".bin")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            media_root = media_store.get_media_root(base)
+            self.assertTrue(media_root.is_dir())
+            self.assertEqual(media_root, base / ".smartcore" / "media")
+            self.assertEqual(media_store.get_media_db_path(base), base / ".smartcore" / "media.db")
+
+            store = media_store.MediaStore(base / "custom.db")
+            created = store.create_asset(
+                kind="video",
+                prompt="Orbit",
+                provider="gemini",
+                model="veo-3.1-generate-preview",
+                status="running",
+            )
+            self.assertEqual(created["status"], "running")
+            self.assertEqual(store.fail_interrupted_jobs(), 1)
+            interrupted = store.get_asset(created["id"])
+            assert interrupted is not None
+            self.assertEqual(interrupted["status"], "failed")
+
 
 if __name__ == "__main__":
     unittest.main()
