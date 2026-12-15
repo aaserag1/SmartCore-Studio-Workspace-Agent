@@ -1,4 +1,4 @@
-import { Cpu, X } from "lucide-react";
+import { Cpu, Play, RotateCw, Square, X } from "lucide-react";
 import type { HealthResponse, TabId } from "../../types";
 import { IconButton, StatusDot, gatewayTone } from "../ui";
 import { useEscapeLayer } from "../useEscapeLayer";
@@ -11,6 +11,8 @@ interface StudioSidebarProps {
   navGroups: StudioNavGroup[];
   health: HealthResponse | null;
   gatewayStatusLabel: string;
+  busyGateway?: boolean;
+  onGatewayAction?: (action: "start" | "stop" | "restart") => void;
   open: boolean;
   onClose: () => void;
   onNavigate: (next: TabId) => void;
@@ -23,11 +25,16 @@ export function StudioSidebar({
   navGroups,
   health,
   gatewayStatusLabel,
+  busyGateway = false,
+  onGatewayAction,
   open,
   onClose,
   onNavigate,
 }: StudioSidebarProps) {
   useEscapeLayer(open, onClose);
+  const gatewayStatus = health?.gateway.status;
+  const isRunning = gatewayStatus === "running";
+  const isStarting = gatewayStatus === "starting";
 
   return (
     <>
@@ -95,17 +102,40 @@ export function StudioSidebar({
         </nav>
 
         <div className="mt-4 border-t border-line px-2 pt-3">
-          <button
-            type="button"
-            onClick={() => onNavigate("dashboard")}
-            className="flex w-full items-center gap-2 rounded-md py-1 text-start text-xs text-fg-muted hover:text-fg"
-          >
-            <StatusDot tone={gatewayTone(health?.gateway.status)} pulse={health?.gateway.status === "starting"} />
-            <span className="truncate">{gatewayStatusLabel}</span>
-            <span className="tabular ms-auto font-mono text-[11px] text-fg-subtle" dir="ltr">
-              :{health?.gateway.port ?? "—"}
-            </span>
-          </button>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => onNavigate("dashboard")}
+              className="flex min-w-0 flex-1 items-center gap-2 rounded-md py-1 text-start text-xs text-fg-muted transition-colors hover:text-fg"
+            >
+              <StatusDot tone={gatewayTone(gatewayStatus)} pulse={isStarting || busyGateway} />
+              <span className="truncate">{gatewayStatusLabel}</span>
+              <span className="tabular ms-auto font-mono text-[11px] text-fg-subtle" dir="ltr">
+                :{health?.gateway.port ?? "—"}
+              </span>
+            </button>
+            {onGatewayAction && health && (
+              <IconButton
+                label={isRunning || isStarting ? t.stopGateway : t.startGateway}
+                disabled={busyGateway}
+                aria-busy={isStarting || busyGateway ? "true" : undefined}
+                onClick={() => onGatewayAction(isRunning || isStarting ? "stop" : "start")}
+                className={
+                  isRunning || isStarting
+                    ? "h-7 w-7 shrink-0 text-fg-muted hover:border-danger/30 hover:bg-danger/10 hover:text-danger"
+                    : "h-7 w-7 shrink-0 text-accent hover:border-accent/30 hover:bg-accent/12 hover:text-accent"
+                }
+              >
+                {busyGateway || isStarting ? (
+                  <RotateCw className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                ) : isRunning ? (
+                  <Square className="h-3 w-3 fill-current" aria-hidden="true" />
+                ) : (
+                  <Play className="h-3 w-3 fill-current" aria-hidden="true" />
+                )}
+              </IconButton>
+            )}
+          </div>
           <div className="mt-1 flex items-center justify-between text-[11px] text-fg-subtle">
             <span>v{health?.version ?? "2.0.2"}</span>
             <span className="max-w-28 truncate">{health?.active_preset ?? "default"}</span>

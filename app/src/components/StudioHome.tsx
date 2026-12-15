@@ -1,22 +1,54 @@
 import { useEffect, useState } from "react";
-import { ArrowUpRight, FolderOpen, MessageSquare, SquarePen } from "lucide-react";
+import { ArrowUpRight, FolderOpen, LayoutDashboard, MessageSquare, Play, RotateCw, Square, SquarePen } from "lucide-react";
 import { api } from "../api";
-import type { ConversationSummary, Language, WorkspaceRecentFolder } from "../types";
-import { Button, Skeleton } from "./ui";
+import type { ConversationSummary, GatewayStatus, Language, WorkspaceRecentFolder } from "../types";
+import { Badge, Button, Skeleton, gatewayTone } from "./ui";
 
 interface StudioHomeProps {
   t: Record<string, string>;
   lang: Language;
   recentWorkspaces: WorkspaceRecentFolder[];
+  gateway?: GatewayStatus;
+  activePreset?: string;
+  gatewayStatusLabel?: string;
+  busyGateway?: boolean;
+  onGatewayAction?: (action: "start" | "stop" | "restart") => void;
+  onOpenDashboard?: () => void;
   onNewChat: () => void;
   onSelectChat: (id: string) => void;
   onOpenProject: (path?: string) => void;
 }
 
-export function StudioHome({ t, lang, recentWorkspaces, onNewChat, onSelectChat, onOpenProject }: StudioHomeProps) {
+export function StudioHome({
+  t,
+  lang,
+  recentWorkspaces,
+  gateway,
+  activePreset,
+  gatewayStatusLabel,
+  busyGateway = false,
+  onGatewayAction,
+  onOpenDashboard,
+  onNewChat,
+  onSelectChat,
+  onOpenProject,
+}: StudioHomeProps) {
   const [recentChats, setRecentChats] = useState<ConversationSummary[] | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const dateFormat = new Intl.DateTimeFormat(lang, { month: "short", day: "numeric" });
+
+  const gatewayStatus = gateway?.status;
+  const isStarting = gatewayStatus === "starting";
+  const isStoppedOrError = gatewayStatus !== "running" && gatewayStatus !== "starting";
+  const resolvedGatewayLabel =
+    gatewayStatusLabel ??
+    (gatewayStatus === "running"
+      ? t.gatewayRunning
+      : gatewayStatus === "starting"
+        ? t.gatewayStarting
+        : gatewayStatus === "error"
+          ? t.gatewayError
+          : t.gatewayStopped);
 
   useEffect(() => {
     let active = true;
@@ -33,18 +65,77 @@ export function StudioHome({ t, lang, recentWorkspaces, onNewChat, onSelectChat,
 
   return (
     <div className="mx-auto w-full max-w-5xl pb-8 pt-3 sm:pt-8">
-      <section className="studio-welcome rounded-3xl border border-line-strong px-6 py-10 sm:px-12 sm:py-14">
-        <div className="max-w-xl">
-          <h1 className="text-[2rem] font-semibold leading-[1.15] text-fg sm:text-5xl">{t.studioHomeTitle}</h1>
-          <p className="mt-4 max-w-md text-[15px] leading-relaxed text-fg-muted sm:text-base">{t.studioHomeDescription}</p>
-          <div className="mt-7 flex flex-wrap gap-2.5">
-            <Button variant="primary" onClick={onNewChat} icon={<SquarePen className="h-4 w-4" />}>
-              {t.newChat}
-            </Button>
-            <Button onClick={() => onOpenProject()} icon={<FolderOpen className="h-4 w-4" />}>
-              {t.openProject}
-            </Button>
+      <section className="studio-welcome rounded-3xl border border-line-strong px-6 py-9 sm:px-12 sm:py-12">
+        <div className="flex flex-col gap-8">
+          <div className="max-w-xl">
+            <h1 className="text-[2rem] font-semibold leading-[1.15] text-fg sm:text-5xl">{t.studioHomeTitle}</h1>
+            <p className="mt-4 max-w-md text-[15px] leading-relaxed text-fg-muted sm:text-base">{t.studioHomeDescription}</p>
+            <div className="mt-7 flex flex-wrap gap-2.5">
+              <Button variant="primary" onClick={onNewChat} icon={<SquarePen className="h-4 w-4" />}>
+                {t.newChat}
+              </Button>
+              <Button onClick={() => onOpenProject()} icon={<FolderOpen className="h-4 w-4" />}>
+                {t.openProject}
+              </Button>
+            </div>
           </div>
+
+          {gateway && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-line bg-canvas/55 px-4 py-3 backdrop-blur-sm">
+              <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+                <Badge tone={gatewayTone(gateway.status)} dot>
+                  {resolvedGatewayLabel}
+                </Badge>
+                <span className="tabular font-mono text-xs text-fg-muted" dir="ltr">
+                  :{gateway.port}
+                </span>
+                {activePreset && (
+                  <span className="inline-flex items-center gap-1.5 rounded-md border border-line bg-surface-2 px-2 py-0.5 text-[11px] text-fg-muted">
+                    <span className="text-fg-subtle">{t.dashboardPresetLabel}:</span>
+                    <span className="font-medium text-fg" dir="auto">{activePreset}</span>
+                  </span>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {onGatewayAction && (
+                  isStoppedOrError ? (
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      disabled={busyGateway}
+                      aria-busy={busyGateway ? "true" : undefined}
+                      onClick={() => onGatewayAction("start")}
+                      icon={busyGateway ? <RotateCw className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+                    >
+                      {t.startGateway}
+                    </Button>
+                  ) : (
+                    <Button
+                      size="sm"
+                      variant="danger"
+                      disabled={busyGateway}
+                      aria-busy={isStarting || busyGateway ? "true" : undefined}
+                      onClick={() => onGatewayAction("stop")}
+                      icon={isStarting || busyGateway ? <RotateCw className="h-3.5 w-3.5 animate-spin" /> : <Square className="h-3.5 w-3.5" />}
+                    >
+                      {t.stopGateway}
+                    </Button>
+                  )
+                )}
+                {onOpenDashboard && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={onOpenDashboard}
+                    icon={<LayoutDashboard className="h-3.5 w-3.5" />}
+                  >
+                    {t.navDashboard}
+                  </Button>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       </section>
 
@@ -92,7 +183,7 @@ export function StudioHome({ t, lang, recentWorkspaces, onNewChat, onSelectChat,
                 <li key={folder.path}>
                   <button type="button" onClick={() => onOpenProject(folder.path)} title={folder.path} className="studio-recent-row">
                     <span className="studio-recent-icon"><FolderOpen className="h-4 w-4" /></span>
-                    <span className="min-w-0 flex-1">
+                    <span className="min-w-0 flex-1 text-start">
                       <span className="block truncate text-sm font-medium text-fg"><bdi>{folder.name}</bdi></span>
                       <span dir="ltr" className="block truncate font-mono text-[11px] text-fg-muted rtl:text-right">{folder.path}</span>
                     </span>

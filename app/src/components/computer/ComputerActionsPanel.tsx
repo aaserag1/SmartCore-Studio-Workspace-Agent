@@ -3,6 +3,7 @@ import {
   Activity,
   Camera,
   Check,
+  ChevronDown,
   Keyboard,
   MousePointerClick,
   ShieldAlert,
@@ -86,73 +87,82 @@ export function ScreenInputPanel({
         </div>
       )}
 
-      <div className="mt-4 grid gap-3 sm:grid-cols-2">
-        <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3">
+      <div className="mt-4 grid gap-3 xl:grid-cols-2">
+        <div className="min-w-0 rounded-xl border border-slate-800 bg-slate-950/70 p-3">
           <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-slate-200">
             <MousePointerClick className="h-3.5 w-3.5 text-cyan-400" />
             Pointer Control
           </div>
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <select
-              value={mouseAction}
-              onChange={(e) => setMouseAction(e.target.value as MouseActionKind)}
-              className="rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-slate-100"
-            >
-              <option value="click">Click</option>
-              <option value="double_click">Double Click</option>
-              <option value="right_click">Right Click</option>
-              <option value="move">Move Only</option>
-            </select>
+          <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
+            <div className="relative inline-flex min-w-0 items-center">
+              <select
+                aria-label="Pointer action"
+                value={mouseAction}
+                onChange={(e) => setMouseAction(e.target.value as MouseActionKind)}
+                className="min-w-0 appearance-none rounded-lg border border-slate-700 bg-slate-900 pe-7 ps-2 py-1 text-slate-100 focus:border-cyan-500 focus:outline-none"
+              >
+                <option value="click">Click</option>
+                <option value="double_click">Double Click</option>
+                <option value="right_click">Right Click</option>
+                <option value="move">Move Only</option>
+              </select>
+              <ChevronDown className="pointer-events-none absolute end-2 h-3.5 w-3.5 text-slate-400" />
+            </div>
             <input
+              dir="ltr"
               type="number"
+              aria-label="X"
               value={mouseX}
               onChange={(e) => setMouseX(Number(e.target.value))}
-              className="w-20 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-white"
+              className="w-20 min-w-0 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-white"
               placeholder="X"
             />
             <input
+              dir="ltr"
               type="number"
+              aria-label="Y"
               value={mouseY}
               onChange={(e) => setMouseY(Number(e.target.value))}
-              className="w-20 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-white"
+              className="w-20 min-w-0 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-white"
               placeholder="Y"
             />
             <button
               type="button"
               onClick={onRunMouse}
               disabled={busy}
-              className="rounded-lg bg-cyan-500/20 px-3 py-1 font-semibold text-cyan-200 hover:bg-cyan-500/30"
+              className="shrink-0 rounded-lg bg-cyan-500/20 px-3 py-1 font-semibold text-cyan-200 hover:bg-cyan-500/30"
             >
               Send
             </button>
           </div>
         </div>
 
-        <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3">
+        <div className="min-w-0 rounded-xl border border-slate-800 bg-slate-950/70 p-3">
           <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-slate-200">
             <Keyboard className="h-3.5 w-3.5 text-emerald-400" />
             Keyboard & Hotkeys
           </div>
           <div className="space-y-2 text-xs">
-            <div className="flex gap-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
               <input
+                dir="auto"
                 value={keyText}
                 onChange={(e) => setKeyText(e.target.value)}
                 placeholder="Text to type (supports Arabic & English)..."
-                className="flex-1 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-white"
+                className="min-w-[140px] flex-1 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-white"
               />
               <input
                 dir="ltr"
                 value={keyCombo}
                 onChange={(e) => setKeyCombo(e.target.value)}
                 placeholder="ctrl+c / enter"
-                className="w-28 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-white"
+                className="w-28 min-w-0 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-white"
               />
               <button
                 type="button"
                 onClick={onRunKeyboard}
                 disabled={busy || (!keyText.trim() && !keyCombo.trim())}
-                className="rounded-lg bg-emerald-500/20 px-3 py-1 font-semibold text-emerald-200 hover:bg-emerald-500/30 disabled:opacity-40"
+                className="shrink-0 rounded-lg bg-emerald-500/20 px-3 py-1 font-semibold text-emerald-200 hover:bg-emerald-500/30 disabled:opacity-40"
               >
                 Send
               </button>

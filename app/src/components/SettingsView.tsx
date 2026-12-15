@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Blocks, Check, FolderOpen, Globe, Image, Monitor, Radio, Settings, Video } from "lucide-react";
+import { Blocks, Check, ChevronDown, FolderOpen, Globe, Image, Monitor, Radio, Settings, Video } from "lucide-react";
 import { api } from "../api";
 import type { CapabilityModule, Language, StudioSettings } from "../types";
 import { Panel, PanelHeader } from "./ui";
@@ -50,22 +50,25 @@ export function SettingsView({
 
         <div className="grid gap-4 md:grid-cols-2">
           <label className="space-y-1.5 text-xs">
-            <span className="text-slate-300">{t.languageLabel}</span>
-            <select
-              value={form.language}
-              onChange={(e) =>
-                setForm((prev) => ({ ...prev, language: e.target.value as Language }))
-              }
-              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
-            >
-              <option value="ar">العربية (RTL)</option>
-              <option value="en">English (LTR)</option>
-            </select>
+            <span className="block text-start text-slate-300">{t.languageLabel}</span>
+            <span className="relative flex items-center">
+              <select
+                value={form.language}
+                onChange={(e) =>
+                  setForm((prev) => ({ ...prev, language: e.target.value as Language }))
+                }
+                className="w-full appearance-none rounded-xl border border-slate-700 bg-slate-950 pe-8 ps-3 py-2 text-sm text-slate-100 focus:border-emerald-500 focus:outline-none"
+              >
+                <option value="ar">العربية (RTL)</option>
+                <option value="en">English (LTR)</option>
+              </select>
+              <ChevronDown className="pointer-events-none absolute end-2.5 h-4 w-4 text-slate-400" />
+            </span>
           </label>
 
           <div className="grid grid-cols-2 gap-3">
             <label className="space-y-1.5 text-xs">
-              <span className="text-slate-300">Host</span>
+              <span className="block text-start text-slate-300">Host</span>
               <input
                 dir="ltr"
                 value={form.host}
@@ -74,7 +77,7 @@ export function SettingsView({
               />
             </label>
             <label className="space-y-1.5 text-xs">
-              <span className="text-slate-300">Port</span>
+              <span className="block text-start text-slate-300">Port</span>
               <input
                 dir="ltr"
                 type="number"

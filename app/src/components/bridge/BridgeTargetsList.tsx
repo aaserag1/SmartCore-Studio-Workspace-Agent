@@ -1,4 +1,4 @@
-import { ExternalLink, Eye, PowerOff, Send } from "lucide-react";
+import { ChevronDown, ExternalLink, Eye, PowerOff, Send } from "lucide-react";
 import type { BridgeEvent, BridgeStatusResponse, BridgeTarget } from "../../types";
 
 const QUICK_LAUNCH_SITES = [
@@ -221,28 +221,32 @@ export function BridgeTestCard({
   return (
     <div className="space-y-3 rounded-2xl border border-slate-800 bg-slate-900/70 p-5">
       <h3 className="text-sm font-semibold text-white">{t.bridgeTestTitle}</h3>
-      <div className="flex gap-2">
-        <select
-          value={testModel}
-          onChange={(e) => setTestModel(e.target.value)}
-          className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100"
-        >
-          {modelOptions.map((m) => (
-            <option key={m} value={m}>
-              {m}
-            </option>
-          ))}
-        </select>
+      <div className="flex flex-wrap gap-2">
+        <div className="relative flex min-w-0 items-center">
+          <select
+            aria-label={t.bridgeTestTitle}
+            value={testModel}
+            onChange={(e) => setTestModel(e.target.value)}
+            className="min-w-0 appearance-none rounded-xl border border-slate-700 bg-slate-950 pe-7 ps-3 py-2 text-xs text-slate-100 focus:border-emerald-500 focus:outline-none"
+          >
+            {modelOptions.map((m) => (
+              <option key={m} value={m}>
+                {m}
+              </option>
+            ))}
+          </select>
+          <ChevronDown className="pointer-events-none absolute end-2.5 h-3.5 w-3.5 text-slate-400" />
+        </div>
         <input
           value={testPrompt}
           onChange={(e) => setTestPrompt(e.target.value)}
-          className="flex-1 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100"
+          className="min-w-[140px] flex-1 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100"
         />
         <button
           type="button"
           onClick={onRunTest}
           disabled={busy || !testPrompt.trim()}
-          className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 py-2 text-xs font-medium text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+          className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 py-2 text-xs font-medium text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
         >
           <Send className="h-3.5 w-3.5" />
           Test
@@ -262,7 +266,9 @@ export function BridgeEventsCard({ events }: { events: BridgeEvent[] }) {
     <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5">
       <h3 className="mb-3 text-sm font-semibold text-white">Bridge Activity</h3>
       {events.length === 0 ? (
-        <div className="text-xs text-slate-500">No bridge events recorded yet.</div>
+        <div dir="ltr" className="text-xs text-slate-500 rtl:text-right">
+          No bridge events recorded yet.
+        </div>
       ) : (
         <div className="max-h-48 space-y-1.5 overflow-y-auto text-xs">
           {events.map((ev) => (
