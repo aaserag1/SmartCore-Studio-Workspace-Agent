@@ -1,6 +1,6 @@
 services:
   smartcore:
-    image: ghcr.io/berriai/litellm:1.113.4
+    image: ghcr.io/berriai/litellm:1.114.2
     restart: unless-stopped
     env_file:
       - .env
